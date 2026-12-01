@@ -102,12 +102,12 @@ impl LanguageAdapter for GoAdapter {
         let prefix = module_prefix(&ast.path);
         let source = ast.source.as_bytes();
         let scope = build_scope(ast.tree.root_node(), source, &prefix);
-        let types = collect_declared_types(ast.tree.root_node(), source);
         let struct_fields = collect_struct_fields(ast.tree.root_node(), source);
         let ctx = FileContext {
-            scope,
-            types,
-            struct_fields,
+            scope: &scope,
+            types: collect_package_var_types(ast.tree.root_node(), source),
+            constructed: HashMap::new(),
+            struct_fields: &struct_fields,
         };
         let mut out = Vec::new();
         collect_refs(ast.tree.root_node(), source, &prefix, None, &ctx, &mut out);
@@ -501,19 +501,49 @@ fn contains_call(node: Node) -> bool {
 /// `RefDecl` from the enclosing function. `current_fn` is `None` outside any function
 /// body, matching every other adapter's `collect_refs`.
 /// This file's imports and declarations, plus the declared type of every named value in
-/// it. Go states types everywhere they matter — method receivers, parameters, `var`
+/// scope. Go states types everywhere they matter — method receivers, parameters, `var`
 /// declarations — so a method call's receiver almost always has a type to look up, with
 /// no inference involved.
+///
+/// `types` holds the package-level `var`s at file level, and those plus one function's own
+/// receiver, parameters and local `var`s inside that function (see `for_function`). One
+/// map for the whole file let a parameter of one function decide what a same-named local
+/// of another one was: `report(w io.Writer)` sent `main`'s `w.Run()` to package `io`,
+/// which the linker then dropped as outside the project.
+///
+/// `constructed` covers the values Go doesn't state a type for: a local bound to a
+/// function's result (`w := worker.New(...)`), mapped to where that function lives. See
+/// `constructed_receiver_target`.
 ///
 /// `struct_fields` extends the same idea one level in: idiomatic Go dependency injection
 /// calls through a struct field (`uc.ChangesRepository.AddOperation(...)`) rather than the
 /// receiver directly, so resolving that call needs the field's own declared type, not just
-/// the receiver's. Scoped to this file only, like `types` — a struct declared in a sibling
-/// file of the same package won't be found (see `collect_struct_fields`).
-struct FileContext {
-    scope: FileScope,
+/// the receiver's. Scoped to this file only — a struct declared in a sibling file of the
+/// same package won't be found (see `collect_struct_fields`).
+struct FileContext<'a> {
+    scope: &'a FileScope,
     types: HashMap<String, String>,
-    struct_fields: HashMap<String, HashMap<String, String>>,
+    constructed: HashMap<String, RefTarget>,
+    struct_fields: &'a HashMap<String, HashMap<String, String>>,
+}
+
+impl<'a> FileContext<'a> {
+    /// The context inside one function or method: this file-level context's names plus the
+    /// function's own receiver, parameters and locals, which shadow them.
+    fn for_function(&self, function: Node, source: &[u8]) -> FileContext<'a> {
+        let mut types = self.types.clone();
+        collect_declared_types_inner(function, source, &mut types);
+        let mut ctx = FileContext {
+            scope: self.scope,
+            types,
+            constructed: self.constructed.clone(),
+            struct_fields: self.struct_fields,
+        };
+        let mut constructed = HashMap::new();
+        collect_constructed(function, source, &ctx, &mut constructed);
+        ctx.constructed.extend(constructed);
+        ctx
+    }
 }
 
 /// The directory a file's package lives in — its module path minus the filename. Go
@@ -584,10 +614,158 @@ fn collect_import_specs(node: Node, source: &[u8], scope: &mut FileScope) {
 /// Maps every named value in this file to its declared type: method receivers, function
 /// parameters, and `var` declarations. Keyed by name across the file — two functions
 /// disagreeing on what `s` is costs a confidence tier, not a missed caller.
-fn collect_declared_types(root: Node, source: &[u8]) -> HashMap<String, String> {
+/// The declared types of the file's package-level `var`s — the only named values every
+/// function in the file can see. A function's own names come from `for_function`.
+fn collect_package_var_types(root: Node, source: &[u8]) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    collect_declared_types_inner(root, source, &mut out);
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() == "var_declaration" {
+            collect_declared_types_inner(child, source, &mut out);
+        }
+    }
     out
+}
+
+/// Go's predeclared functions. Called bare like a package-local function, but nothing
+/// they return has methods declared in this package.
+const BUILTINS: &[&str] = &[
+    "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max",
+    "min", "new", "panic", "print", "println", "real", "recover",
+];
+
+/// Every local in `node` bound to a function call's result without a stated type —
+/// `w := worker.New(...)`, `w, err := worker.New(...)`, `var w = worker.New(...)` — mapped
+/// to where the called function lives (see `constructor_target`).
+fn collect_constructed(
+    node: Node,
+    source: &[u8],
+    ctx: &FileContext,
+    out: &mut HashMap<String, RefTarget>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let bindings = match child.kind() {
+            "short_var_declaration" => child
+                .child_by_field_name("left")
+                .map(named_children)
+                .zip(child.child_by_field_name("right").map(named_children)),
+            "var_spec" if child.child_by_field_name("type").is_none() => {
+                let mut names_cursor = child.walk();
+                let names: Vec<Node> = child
+                    .children_by_field_name("name", &mut names_cursor)
+                    .collect();
+                child
+                    .child_by_field_name("value")
+                    .map(|value| (names, named_children(value)))
+            }
+            _ => None,
+        };
+        if let Some((names, values)) = bindings {
+            // One call can fill several names (`w, err := New()`); its first result is
+            // the value. Otherwise names and values pair up one to one.
+            let pairs: Vec<(Node, Node)> = match values.as_slice() {
+                [only] if names.len() > 1 => {
+                    names.first().map(|n| (*n, *only)).into_iter().collect()
+                }
+                _ => names.iter().copied().zip(values.iter().copied()).collect(),
+            };
+            for (name, value) in pairs {
+                if name.kind() != "identifier" || value.kind() != "call_expression" {
+                    continue;
+                }
+                let target = value
+                    .child_by_field_name("function")
+                    .and_then(|callee| constructor_target(callee, source, ctx));
+                if let (Ok(name), Some(target)) = (name.utf8_text(source), target) {
+                    out.insert(name.to_string(), target);
+                }
+            }
+        }
+        collect_constructed(child, source, ctx, out);
+    }
+}
+
+fn named_children(node: Node) -> Vec<Node> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+/// Where a function called for its result lives, when the callee is a function rather
+/// than a method: a bare name is this package's (or an import's), `pkg.New` is the
+/// imported package's. A builder method chained on one (`pkg.New(..).WithMetrics(..)`)
+/// is followed back to that constructor, since a builder returns its own receiver. A
+/// method call on anything else (`x.Get()`) is `None` — its result says nothing about the
+/// package it is declared in.
+///
+/// That package is where Go puts a constructor's type and so its methods. It is evidence
+/// of the same strength as a declared type, which also only resolves to its package (see
+/// `resolve_declared_type`).
+fn constructor_target(callee: Node, source: &[u8], ctx: &FileContext) -> Option<RefTarget> {
+    if let Some(chained) = callee
+        .child_by_field_name("operand")
+        .filter(|operand| operand.kind() == "call_expression")
+    {
+        return constructor_target(chained.child_by_field_name("function")?, source, ctx);
+    }
+    let target = match callee.kind() {
+        "identifier" => {
+            let name = callee.utf8_text(source).ok()?;
+            if BUILTINS.contains(&name)
+                || ctx.types.contains_key(name)
+                || ctx.constructed.contains_key(name)
+            {
+                return None;
+            }
+            ctx.scope.bare(name)
+        }
+        "selector_expression" => {
+            let operand = callee.child_by_field_name("operand")?;
+            if operand.kind() != "identifier" {
+                return None;
+            }
+            let name = operand.utf8_text(source).ok()?;
+            if ctx.types.contains_key(name) || ctx.constructed.contains_key(name) {
+                return None;
+            }
+            ctx.scope.qualified(name)
+        }
+        _ => return None,
+    };
+    matches!(target, RefTarget::Module(_)).then_some(target)
+}
+
+/// Where a method call's receiver came from, when it is a constructor's result rather
+/// than a value with a stated type: a local bound to one (`w := worker.New(..)`, then
+/// `w.Run()`) or the call itself (`New(..).Run()`). The method is then looked for in the
+/// constructor's package.
+///
+/// This is a reference added beside the name-only one `call_target` already makes, not a
+/// replacement: a constructor can return a type from another package, and then this one
+/// finds nothing in its own and the name-only reference still stands. The blast-radius
+/// engine keeps a caller's strongest edge.
+fn constructed_receiver_target(
+    callee: Node,
+    source: &[u8],
+    ctx: &FileContext,
+) -> Option<RefTarget> {
+    if callee.kind() != "selector_expression" {
+        return None;
+    }
+    let operand = callee.child_by_field_name("operand")?;
+    match operand.kind() {
+        "identifier" => {
+            let name = operand.utf8_text(source).ok()?;
+            if ctx.types.contains_key(name) {
+                return None;
+            }
+            ctx.constructed.get(name).cloned()
+        }
+        "call_expression" => {
+            constructor_target(operand.child_by_field_name("function")?, source, ctx)
+        }
+        _ => None,
+    }
 }
 
 fn collect_declared_types_inner(node: Node, source: &[u8], out: &mut HashMap<String, String>) {
@@ -816,9 +994,10 @@ fn collect_refs(
             "function_declaration" => {
                 if let Some(name) = field_text(child, "name", source) {
                     let qualified = join_path(prefix, name);
-                    emit_signature_type_refs(child, source, &qualified, ctx, out);
+                    let fn_ctx = ctx.for_function(child, source);
+                    emit_signature_type_refs(child, source, &qualified, &fn_ctx, out);
                     if let Some(body) = child.child_by_field_name("body") {
-                        collect_refs(body, source, prefix, Some(&qualified), ctx, out);
+                        collect_refs(body, source, prefix, Some(&qualified), &fn_ctx, out);
                     }
                 }
             }
@@ -829,9 +1008,10 @@ fn collect_refs(
                 ) {
                     if let Some(receiver_type) = last_identifier_text(receiver, source) {
                         let qualified = join_path(&join_path(prefix, receiver_type), name);
-                        emit_signature_type_refs(child, source, &qualified, ctx, out);
+                        let fn_ctx = ctx.for_function(child, source);
+                        emit_signature_type_refs(child, source, &qualified, &fn_ctx, out);
                         if let Some(body) = child.child_by_field_name("body") {
-                            collect_refs(body, source, prefix, Some(&qualified), ctx, out);
+                            collect_refs(body, source, prefix, Some(&qualified), &fn_ctx, out);
                         }
                     }
                 }
@@ -875,6 +1055,14 @@ fn collect_refs(
                             out.push(RefDecl {
                                 from_qualified_path: from.to_string(),
                                 to_name: join_path(&type_name, name),
+                                kind: EdgeKind::Calls,
+                                to_target,
+                            });
+                        }
+                        if let Some(to_target) = constructed_receiver_target(func, source, ctx) {
+                            out.push(RefDecl {
+                                from_qualified_path: from.to_string(),
+                                to_name: name.to_string(),
                                 kind: EdgeKind::Calls,
                                 to_target,
                             });

@@ -4,6 +4,20 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Go: a method called on a constructor's result now resolves through the constructor's
+  package. That covers a local bound to one (`w := worker.New(..)`, then `w.Run(ctx)`,
+  goroutine closures included), one built through builder methods
+  (`w := worker.New(..).WithMetrics(..)`), and a call chained on it (`New(..).Run(ctx)`). These used
+  to match the method by name only, which put them in the heuristic tier whenever another
+  type had a method of that name, so `--min-confidence probable` or `exact` dropped them.
+  ([#27](https://github.com/AncientiCe/impact-rs/issues/27))
+- Go: a parameter or local of one function no longer decides the type of a same-named
+  value in another function of the same file. A `report(w io.Writer)` used to send
+  `main`'s `w.Run()` to package `io`, and the call was then dropped as outside the project.
+  ([#27](https://github.com/AncientiCe/impact-rs/issues/27))
+
 ## [0.12.9] - 2026-12-01
 
 ### Fixed
