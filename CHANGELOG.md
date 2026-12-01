@@ -4,6 +4,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.12.10] - 2026-12-01
+
 ### Fixed
 
 - Go: a method called on a constructor's result now resolves through the constructor's
