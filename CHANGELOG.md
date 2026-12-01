@@ -4,6 +4,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.12.9] - 2026-12-01
+
 ### Fixed
 
 - Rust/axum: every `.route(..)` in a chained router
