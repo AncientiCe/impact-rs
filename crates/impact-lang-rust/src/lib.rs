@@ -108,13 +108,19 @@ impl LanguageAdapter for RustAdapter {
 
     fn extract_contract_refs(&self, ast: &FileAst) -> Vec<ContractRef> {
         let prefix = module_prefix(&ast.path);
+        let source = ast.source.as_bytes();
+        let mut free_fns = HashSet::new();
+        collect_free_fns(ast.tree.root_node(), source, &prefix, &mut free_fns);
         let mut out = Vec::new();
         collect_contracts(
             ast.tree.root_node(),
-            ast.source.as_bytes(),
+            source,
             &prefix,
             None,
-            &self.config,
+            &ContractScope {
+                config: &self.config,
+                free_fns: &free_fns,
+            },
             &mut out,
         );
         out
@@ -473,7 +479,9 @@ struct FileContext {
     scope: FileScope,
     /// What `crate::` means in this file — see `crate_root`.
     crate_root: String,
-    field_types: HashMap<String, String>,
+    /// Each struct field's declared type as path segments — `["semantic", "Engine"]`
+    /// for `semantic: semantic::Engine` — so the module the type lives in survives.
+    field_types: HashMap<String, Vec<String>>,
     binding_types: HashMap<String, String>,
     /// Each method declared in an `impl` block here, by qualified path, mapped to the
     /// impl's type — what `self` is inside that method.
@@ -730,13 +738,13 @@ fn extend_use_path(node: Node, source: &[u8], module: &UseModule, path: &mut Vec
 /// at a `self.field` call site is knowable, but two structs in one file sharing a field
 /// name *and* disagreeing on its type is rare enough that carrying the extra state buys
 /// nothing. Worst case the wrong type resolves and the call comes back `Probable`.
-fn collect_field_types(root: Node, source: &[u8]) -> HashMap<String, String> {
+fn collect_field_types(root: Node, source: &[u8]) -> HashMap<String, Vec<String>> {
     let mut out = HashMap::new();
     collect_field_types_inner(root, source, &mut out);
     out
 }
 
-fn collect_field_types_inner(node: Node, source: &[u8], out: &mut HashMap<String, String>) {
+fn collect_field_types_inner(node: Node, source: &[u8], out: &mut HashMap<String, Vec<String>>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "field_declaration" {
@@ -744,8 +752,8 @@ fn collect_field_types_inner(node: Node, source: &[u8], out: &mut HashMap<String
                 field_text(child, "name", source),
                 child.child_by_field_name("type"),
             ) {
-                if let Some(type_name) = base_type_name(type_node, source) {
-                    out.insert(name.to_string(), type_name.to_string());
+                if let Some(segments) = base_type_segments(type_node, source) {
+                    out.insert(name.to_string(), segments);
                 }
             }
             continue;
@@ -868,14 +876,66 @@ fn base_type_name<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
     None
 }
 
+/// `base_type_name` with the type's own path kept: `["semantic", "Engine"]` for
+/// `Arc<semantic::Engine>`, `["Engine"]` for `&Engine`.
+fn base_type_segments(node: Node, source: &[u8]) -> Option<Vec<String>> {
+    if node.kind() == "generic_type" {
+        if let Some(arguments) = node.child_by_field_name("type_arguments") {
+            if let Some(inner) = base_type_segments(arguments, source) {
+                return Some(inner);
+            }
+        }
+    }
+    match node.kind() {
+        "type_identifier" => return node.utf8_text(source).ok().map(|t| vec![t.to_string()]),
+        "scoped_type_identifier" => {
+            let mut segments = Vec::new();
+            if let Some(path) = node.child_by_field_name("path") {
+                path_segments(path, source, &mut segments);
+            }
+            let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
+            segments.push(name.to_string());
+            return Some(segments);
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(found) = base_type_segments(child, source) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Where a field's declared type lives. A bare type name resolves through this file's
+/// imports and declarations; a path (`semantic::Engine`) names its module outright, and
+/// that module's leading segment resolves the same way — a `mod semantic;` here or a
+/// `use crate::service::semantic;` — before the rest of the path is appended to it.
+fn field_type_target(segments: &[String], ctx: &FileContext) -> RefTarget {
+    let Some((type_name, module)) = segments.split_last() else {
+        return RefTarget::Opaque;
+    };
+    let Some(first) = module.first() else {
+        return ctx.scope.qualified(type_name);
+    };
+    if matches!(first.as_str(), "crate" | "self" | "super") {
+        return qualifier_target(module, ctx);
+    }
+    match ctx.scope.qualified(first) {
+        RefTarget::Module(base) => RefTarget::Module(prepend_module(&base, &module.join("::"))),
+        _ => RefTarget::Module(module.join("::")),
+    }
+}
+
 /// Where a call's callee expression points, as far as this file can say.
 ///
 /// The shapes that carry evidence: a bare name the file imports or declares, a path
 /// (`crate::repo::save`, `PaymentService::charge`) whose qualifier normalizes to a
-/// module, and `self.method()` / `self.field.method()` where the field's declared type is
-/// known. Anything else — a method call on a local, a parameter, a chained expression —
-/// is `Opaque`, because the receiver's type needs the type inference this adapter
-/// deliberately doesn't do.
+/// module, `self.method()`, and `<anything>.field.method()` where a struct in this file
+/// declares `field`'s type. Anything else — a method call on an untyped local, a
+/// parameter, a chained call — is `Opaque`, because the receiver's type needs the type
+/// inference this adapter deliberately doesn't do.
 fn call_target(func: Node, source: &[u8], ctx: &FileContext) -> RefTarget {
     match func.kind() {
         "identifier" => func
@@ -903,8 +963,12 @@ fn call_target(func: Node, source: &[u8], ctx: &FileContext) -> RefTarget {
     }
 }
 
-/// The target for a method call's receiver: `self` is this file's own module, `self.field`
-/// resolves through the field's declared type, and everything else is `Opaque`.
+/// The target for a method call's receiver: `self` is this file's own module, a field
+/// access resolves through the field's declared type, and everything else is `Opaque`.
+///
+/// The field's owner doesn't have to be `self`: in `app.blocking(|s| s.semantic.search())`
+/// the closure parameter `s` has no type this adapter can read, but the field name alone
+/// still finds the declaration (see `collect_field_types` for why a name is enough).
 fn receiver_target(receiver: Node, source: &[u8], ctx: &FileContext) -> RefTarget {
     match receiver.kind() {
         "self" => ctx.scope.own(),
@@ -912,20 +976,12 @@ fn receiver_target(receiver: Node, source: &[u8], ctx: &FileContext) -> RefTarge
             .utf8_text(source)
             .map(|name| binding_target(name, ctx))
             .unwrap_or(RefTarget::Opaque),
-        "field_expression" => {
-            let is_self_field = receiver
-                .child_by_field_name("value")
-                .is_some_and(|v| v.kind() == "self");
-            if !is_self_field {
-                return RefTarget::Opaque;
-            }
-            receiver
-                .child_by_field_name("field")
-                .and_then(|f| f.utf8_text(source).ok())
-                .and_then(|field| ctx.field_types.get(field))
-                .map(|type_name| ctx.scope.qualified(type_name))
-                .unwrap_or(RefTarget::Opaque)
-        }
+        "field_expression" => receiver
+            .child_by_field_name("field")
+            .and_then(|f| f.utf8_text(source).ok())
+            .and_then(|field| ctx.field_types.get(field))
+            .map(|segments| field_type_target(segments, ctx))
+            .unwrap_or(RefTarget::Opaque),
         _ => RefTarget::Opaque,
     }
 }
@@ -1487,8 +1543,9 @@ fn axum_route_call(call: Node, source: &[u8]) -> Option<(String, String, String)
     if verb_call.kind() != "call_expression" {
         return None;
     }
+    // `post(..)` or the same verb through its path, `axum::routing::post(..)`.
     let verb_fn = verb_call.child_by_field_name("function")?;
-    let verb = verb_fn.utf8_text(source).ok()?.to_lowercase();
+    let verb = last_identifier_text(verb_fn, source)?.to_lowercase();
     if !HTTP_VERBS.contains(&verb.as_str()) {
         return None;
     }
@@ -1520,6 +1577,40 @@ fn extract_table_refs(sql: &str) -> Vec<(String, ContractRole)> {
     out
 }
 
+/// What `collect_contracts` reads besides the tree: the detector settings, and the
+/// qualified path of every free function this file declares (see `collect_free_fns`).
+struct ContractScope<'a> {
+    config: &'a DetectorConfig,
+    free_fns: &'a HashSet<String>,
+}
+
+/// Records the qualified path of every free function in the file — module-level, inside
+/// any inline `mod`, but not an `impl` method or a function nested in another's body.
+/// A route's handler named by a bare identifier is one of these when the router sits
+/// beside it, and naming it by that path keeps the route off every same-named method
+/// elsewhere (`post(search)` vs. a dozen `Store::search`s).
+fn collect_free_fns(node: Node, source: &[u8], prefix: &str, out: &mut HashSet<String>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "function_item" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    out.insert(join_path(prefix, name));
+                }
+            }
+            "mod_item" => {
+                if let (Some(name), Some(body)) = (
+                    field_text(child, "name", source),
+                    child.child_by_field_name("body"),
+                ) {
+                    collect_free_fns(body, source, &join_path(prefix, name), out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Walks the same item shapes as `collect_refs`, looking for contract relationships:
 /// axum route registrations (API), event struct construction and typed parameters
 /// (EVENTS), and `sqlx` query macros (DATABASE). Each candidate is emitted regardless of
@@ -1532,9 +1623,10 @@ fn collect_contracts(
     source: &[u8],
     prefix: &str,
     current_fn: Option<&str>,
-    config: &DetectorConfig,
+    scope: &ContractScope,
     out: &mut Vec<ContractRef>,
 ) {
+    let config = scope.config;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -1545,23 +1637,34 @@ fn collect_contracts(
                         collect_param_events(params, source, &qualified, out);
                     }
                     if let Some(body) = child.child_by_field_name("body") {
-                        collect_contracts(body, source, prefix, Some(&qualified), config, out);
+                        collect_contracts(body, source, prefix, Some(&qualified), scope, out);
                     }
                 }
             }
             "call_expression" => {
                 if config.api_frameworks.iter().any(|f| f == "axum") {
                     if let Some((verb, path, handler)) = axum_route_call(child, source) {
+                        let local = join_path(prefix, &handler);
                         out.push(ContractRef {
                             contract_kind: ContractKind::ApiRoute,
                             contract_id: format!("{verb} {path}"),
-                            symbol_name: handler,
+                            symbol_name: if scope.free_fns.contains(&local) {
+                                local
+                            } else {
+                                handler
+                            },
                             role: ContractRole::Produces,
                         });
                     }
                 }
+                // The callee holds the rest of a method chain: in
+                // `Router::new().route(a).route(b).with_state(s)` every `.route` but the
+                // outermost call sits inside the next call's `function` field.
+                if let Some(function) = child.child_by_field_name("function") {
+                    collect_contracts(function, source, prefix, current_fn, scope, out);
+                }
                 if let Some(args) = child.child_by_field_name("arguments") {
-                    collect_contracts(args, source, prefix, current_fn, config, out);
+                    collect_contracts(args, source, prefix, current_fn, scope, out);
                 }
             }
             "struct_expression" => {
@@ -1603,7 +1706,7 @@ fn collect_contracts(
                     child.child_by_field_name("body"),
                 ) {
                     let new_prefix = join_path(prefix, type_name);
-                    collect_contracts(body, source, &new_prefix, current_fn, config, out);
+                    collect_contracts(body, source, &new_prefix, current_fn, scope, out);
                 }
             }
             "mod_item" => {
@@ -1612,11 +1715,11 @@ fn collect_contracts(
                     child.child_by_field_name("body"),
                 ) {
                     let new_prefix = join_path(prefix, name);
-                    collect_contracts(body, source, &new_prefix, current_fn, config, out);
+                    collect_contracts(body, source, &new_prefix, current_fn, scope, out);
                 }
             }
             _ => {
-                collect_contracts(child, source, prefix, current_fn, config, out);
+                collect_contracts(child, source, prefix, current_fn, scope, out);
             }
         }
     }

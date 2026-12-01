@@ -4,6 +4,30 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Rust/axum: every `.route(..)` in a chained router
+  (`Router::new().route(a).route(b).with_state(s)`) is now reported under API. Only the
+  outermost call of a method chain used to be checked, so any route followed by another
+  call in the chain was dropped, which in practice meant most of a router's routes. A
+  verb written with its path (`axum::routing::put(create)`) now counts as a verb too.
+  ([#26](https://github.com/AncientiCe/impact-rs/issues/26))
+- Rust/axum: a route whose handler is declared beside the router is now tied to that
+  handler alone. The handler was matched by bare name, so `post(search)` attached the
+  route to every symbol named `search` in the project.
+  ([#26](https://github.com/AncientiCe/impact-rs/issues/26))
+- Rust: a method call through any struct field (`s.semantic.search(..)`), not only
+  `self.field`, now resolves through the field's declared type. A field typed with a
+  module path (`semantic: semantic::Engine`) resolves to that module. This covers app
+  state reached through a closure parameter handed to a helper (`app.blocking(|s| ..)`),
+  which used to match by method name only and drop to the heuristic tier.
+  ([#26](https://github.com/AncientiCe/impact-rs/issues/26))
+
+### Changed
+
+- Dropped the `homepage` manifest key, which only repeated `repository` and now draws
+  a cargo warning.
+
 ## [0.12.8] - 2026-11-27
 
 ### Fixed
