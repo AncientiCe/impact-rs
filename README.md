@@ -255,7 +255,7 @@ jobs:
       - uses: AncientiCe/impact-rs@master
 ```
 
-It downloads an `impact` release, checks its checksum, and runs everything on the runner. Linux, macOS and x64 Windows runners work.
+It downloads an `impact` release, checks its checksum, and runs everything on the runner. There are releases for Linux, macOS and x64 Windows runners.
 
 | Input | Default | Effect |
 |---|---|---|
