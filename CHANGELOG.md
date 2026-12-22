@@ -4,6 +4,11 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated `serde_json` for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659,
+  and replaced the yanked `serde` 1.0.229.
+
 ## [0.12.10] - 2026-12-01
 
 ### Fixed
