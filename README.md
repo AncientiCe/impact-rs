@@ -232,6 +232,45 @@ reported one that doesn't exist.*
 
 </details>
 
+## 🔁 Use it on pull requests
+
+The GitHub Action comments on a pull request with the callers, API routes, events, database tables and tests its changes reach. When you push again, it updates that comment instead of adding another.
+
+```yaml
+# .github/workflows/impact.yml
+name: Impact
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: AncientiCe/impact-rs@master
+```
+
+It downloads an `impact` release, checks its checksum, and runs everything on the runner. Linux, macOS and x64 Windows runners work.
+
+| Input | Default | Effect |
+|---|---|---|
+| `path` | `.` | The project to analyse, relative to the repository root. In a monorepo, use one step per project; each gets its own comment. |
+| `version` | `latest` | The `impact` release to use. It has to be newer than 0.12.10. |
+| `binary` | | An `impact` binary already on the runner, used instead of downloading one. |
+| `min-confidence` | `heuristic` | Hides callers below this [confidence](#confidence). |
+| `token` | the workflow's token | The token that writes the comment. |
+
+- **The full report is in the job summary too.** Lists stop at 25 entries, but the counts are always the real ones.
+- **It reports, it doesn't block.** A large blast radius never fails the check.
+- **If the changes reach nothing, it doesn't post a comment.** An earlier comment is updated to say so.
+- **Pull requests from forks get only the job summary**, because GitHub gives them a read-only token.
+- **Deleted code is not covered.** The index is built from the pull request's version of the code, so a function it removes has no callers to list.
+
 ## 📖 Reading a report
 
 | Section | What it means |
@@ -307,6 +346,7 @@ Run `impact <command> --help` for the full flag list of any command.
 | `--explain` | Shows how each INDIRECT entry is reached from its nearest DIRECT caller. |
 | `--summary` | Compact output: counts per section, all DIRECT entries, and INDIRECT entries grouped by file. Use it when a widely used file produces hundreds of entries. |
 | `--json` | Machine-readable output. |
+| `--markdown` | `diff` only. A markdown report sized for a pull request comment ([GitHub Action](#-use-it-on-pull-requests)). |
 
 ## ✏️ Describing a change: the `impact change` grammar
 
