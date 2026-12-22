@@ -41,7 +41,7 @@ pub fn render(report: &ImpactReport, cross_project: Option<&[CrossProjectMatch]>
         section(&mut out, "API routes", names(&report.api));
         section(&mut out, "Events", names(&report.events));
         section(&mut out, "Database tables", names(&report.database));
-        section(&mut out, "Other projects", matches(cross_project));
+        section(&mut out, "Other projects", project_matches(cross_project));
         section(&mut out, "Direct callers", dependents(&report.direct));
         collapsed(&mut out, "Indirect callers", dependents(&report.indirect));
         collapsed(
@@ -112,7 +112,7 @@ fn dependents(dependents: &[Dependent]) -> Vec<String> {
         .collect()
 }
 
-fn matches(matches: &[CrossProjectMatch]) -> Vec<String> {
+fn project_matches(matches: &[CrossProjectMatch]) -> Vec<String> {
     matches
         .iter()
         .map(|m| {
