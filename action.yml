@@ -1,0 +1,38 @@
+name: impact pull request report
+description: Comments on a pull request with the callers, API routes, events, database tables and tests its changes reach.
+author: AncientiCe
+branding:
+  icon: git-pull-request
+  color: red
+
+inputs:
+  path:
+    description: Project to analyse, relative to the repository root.
+    default: .
+  version:
+    description: impact release to use, such as 0.12.11. The default is the latest one.
+    default: latest
+  binary:
+    description: Path to an impact binary already on the runner. Nothing is downloaded when this is set.
+    default: ""
+  min-confidence:
+    description: Hide callers matched with less certainty than this (exact, probable or heuristic).
+    default: heuristic
+  token:
+    description: Token that writes the comment. It needs pull-requests write permission.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/pr-comment.sh"
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BINARY: ${{ inputs.binary }}
+        INPUT_MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}

@@ -2,6 +2,7 @@ mod analytics;
 mod blindspot;
 mod hook;
 mod install;
+mod markdown;
 mod mcp;
 mod ops;
 mod update;
@@ -166,6 +167,10 @@ enum Command {
         /// Print machine-readable JSON instead of the tree-text report.
         #[arg(long)]
         json: bool,
+        /// Print a markdown report, sized to fit a pull request comment. This is what the
+        /// GitHub Action posts.
+        #[arg(long, conflicts_with_all = ["json", "summary"])]
+        markdown: bool,
     },
     /// Draft a GitHub issue reporting a case where `impact` missed or misreported
     /// something — only after manually confirming the gap (see the agent rule's "BLIND
@@ -399,6 +404,7 @@ fn main() -> anyhow::Result<()> {
             explain,
             summary,
             json,
+            markdown,
         } => with_update_notice(with_usage_recorded("diff", || {
             run_diff(
                 file.as_deref(),
@@ -409,6 +415,7 @@ fn main() -> anyhow::Result<()> {
                 explain,
                 summary,
                 json,
+                markdown,
             )
         })),
         Command::ReportBlindspot {
@@ -720,6 +727,7 @@ fn run_diff(
     explain: bool,
     summary: bool,
     json: bool,
+    markdown: bool,
 ) -> anyhow::Result<()> {
     let diff_text = match file {
         Some(path) => {
@@ -735,6 +743,12 @@ fn run_diff(
     };
 
     let local = ops::diff_impact(&diff_text, project, cache_dir)?;
+    if markdown {
+        let (local, cross_project) =
+            refine_report(local, project, workspace, min_confidence, explain)?;
+        print!("{}", markdown::render(&local, cross_project.as_deref()));
+        return Ok(());
+    }
     print_report(
         local,
         project,
@@ -896,6 +910,30 @@ fn run_change(
     )
 }
 
+/// Applies the options every report format shares: the confidence filter, `--explain`, and
+/// matches in the sibling projects of `--workspace`.
+fn refine_report(
+    local: ImpactReport,
+    project: Option<&Path>,
+    workspace: Option<&Path>,
+    min_confidence: Option<MinConfidence>,
+    explain: bool,
+) -> anyhow::Result<(ImpactReport, Option<Vec<CrossProjectMatch>>)> {
+    let local = match min_confidence {
+        Some(min) => impact_core::filter_min_confidence(local, min.into()),
+        None => local,
+    };
+    let local = impact_core::apply_explain(local, explain);
+
+    match workspace {
+        None => Ok((local, None)),
+        Some(workspace_path) => {
+            let report = ops::cross_project_report(local, project, workspace_path)?;
+            Ok((report.local, Some(report.cross_project)))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_report(
     local: ImpactReport,
@@ -906,19 +944,7 @@ fn print_report(
     summary: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let local = match min_confidence {
-        Some(min) => impact_core::filter_min_confidence(local, min.into()),
-        None => local,
-    };
-    let local = impact_core::apply_explain(local, explain);
-
-    let (local, cross_project) = match workspace {
-        None => (local, None),
-        Some(workspace_path) => {
-            let report = ops::cross_project_report(local, project, workspace_path)?;
-            (report.local, Some(report.cross_project))
-        }
-    };
+    let (local, cross_project) = refine_report(local, project, workspace, min_confidence, explain)?;
 
     if summary {
         let summary_report =
