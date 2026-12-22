@@ -4,6 +4,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.12.11] - 2026-12-23
+
 ### Added
 
 - A GitHub Action (`uses: AncientiCe/impact-rs@master`) that comments on a pull request
