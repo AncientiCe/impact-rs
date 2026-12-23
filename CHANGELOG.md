@@ -11,6 +11,7 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ### Fixed
 
+- A source file that isn't valid UTF-8 no longer stops the whole project from being indexed.
 - Rust: functions of one name on one type are no longer merged into one. A type's
   `From<String>` and `From<&str>`, or its `Display` and `Debug`, are now separate symbols,
   shown as `Body::from[From<String>]`. A call goes to the one that takes its argument's type

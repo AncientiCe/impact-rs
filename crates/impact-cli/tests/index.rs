@@ -51,3 +51,39 @@ fn second_run_against_unchanged_fixture_is_skipped() {
     assert_eq!(second["files_skipped"], 1);
     assert_eq!(second["symbols_indexed"], 0);
 }
+
+/// Latin-1 comments, or a test file that is deliberately broken, don't keep the rest of the
+/// project from being indexed: what can be read of the file is.
+#[test]
+fn a_file_that_is_not_utf8_is_still_indexed() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("latin.py"),
+        b"# caf\xe9\ndef brew():\n    return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("shop.py"),
+        "from latin import brew\n\n\ndef serve():\n    return brew()\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::cargo_bin("impact")
+            .unwrap()
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(run(&["index", ".", "--json"])["files_indexed"], 2);
+    assert_eq!(
+        run(&["query", "latin.py", "--json"])["direct"][0]["path"],
+        "shop::serve"
+    );
+}

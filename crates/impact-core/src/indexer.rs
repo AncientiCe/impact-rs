@@ -175,7 +175,7 @@ impl<'a> Indexer<'a> {
 
             for (adapter, globs) in &manifests {
                 if globs.is_match(&rel_str) {
-                    let content = std::fs::read_to_string(path)?;
+                    let content = read_source(path)?;
                     if let Some(package) = adapter.parse_manifest(rel, &content) {
                         packages.push((adapter.language_id().to_string(), package));
                     }
@@ -190,7 +190,7 @@ impl<'a> Indexer<'a> {
                 continue;
             };
 
-            let content = std::fs::read_to_string(path)?;
+            let content = read_source(path)?;
             let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
 
             seen.insert(rel_str.clone());
@@ -337,4 +337,12 @@ impl<'a> Indexer<'a> {
         }
         Ok(builder.build()?)
     }
+}
+
+/// A source file's text. Bytes that aren't valid UTF-8 are replaced: one such file is no
+/// reason to leave the whole project unindexed.
+fn read_source(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
