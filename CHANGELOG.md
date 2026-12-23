@@ -4,6 +4,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 Every entry below comes from comparing `impact` with each language's own tooling
 (rust-analyzer, Pyright, the TypeScript language server) on ripgrep, axum, httpx, Flask,
 Hono and Zod: 200 symbols each. The share of real callers found went from 54% to 97% on
