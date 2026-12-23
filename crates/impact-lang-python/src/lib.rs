@@ -26,11 +26,13 @@
 //! `.route(path, verb(handler))` call, there's no separate handler argument to extract,
 //! so `symbol_name` is just the decorated function's own qualified path.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use impact_core::{
-    ContractKind, ContractRef, ContractRole, DetectorConfig, EdgeKind, FileAst, FileScope,
-    LanguageAdapter, NodeKind, RefDecl, RefTarget, SymbolDecl, MODULE_SCOPE,
+    Bindings, ContractKind, ContractRef, ContractRole, DetectorConfig, EdgeKind, FileAst,
+    FileScope, LanguageAdapter, NodeKind, RefDecl, RefTarget, SymbolDecl, MODULE_SCOPE,
 };
 use tree_sitter::Node;
 
@@ -108,14 +110,34 @@ impl LanguageAdapter for PythonAdapter {
     fn extract_references(&self, ast: &FileAst) -> Vec<RefDecl> {
         let prefix = module_prefix(&ast.path);
         let source = ast.source.as_bytes();
-        let scope = build_scope(ast.tree.root_node(), source, &prefix);
-        let mut out = module_imports(ast.tree.root_node(), source, &prefix);
+        let importer = importer_path(&ast.path, &prefix);
+        let scope = build_scope(ast.tree.root_node(), source, &prefix, &importer);
+        let root = ast.tree.root_node();
+        let mut bindings = Bindings::default();
+        collect_bindings(root, source, &root.byte_range(), &mut bindings);
+        let mut attributes = HashMap::new();
+        collect_attribute_types(root, source, &bindings, &mut attributes);
+        let mut out = module_imports(root, source, &prefix, &importer);
+        if is_package_init(&ast.path) {
+            out.extend(package_reexports(root, source, &prefix, &importer));
+        }
+        let file = FileContext {
+            scope,
+            bindings,
+            attributes: attributes
+                .into_iter()
+                .filter_map(|(name, declared)| Some((name, declared?)))
+                .collect(),
+        };
         collect_refs(
-            ast.tree.root_node(),
+            root,
             source,
-            &prefix,
-            None,
-            &scope,
+            &Place {
+                prefix: &prefix,
+                class: None,
+                function: None,
+            },
+            &file,
             &mut out,
         );
         out
@@ -132,6 +154,43 @@ impl LanguageAdapter for PythonAdapter {
             &mut out,
         );
         out
+    }
+}
+
+/// What one file says about the names used in it.
+struct FileContext {
+    scope: FileScope,
+    /// What each parameter and local variable holds.
+    bindings: Bindings,
+    /// The type of each `self.<name>` the file's classes set or annotate.
+    attributes: HashMap<String, String>,
+}
+
+/// Where in the file a reference stands.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    /// The qualified path a definition here is indexed under.
+    prefix: &'a str,
+    /// The enclosing class, by its path within the file (`Outer::Inner`).
+    class: Option<&'a str>,
+    /// The enclosing symbol the reference belongs to, if any but the module itself.
+    function: Option<&'a str>,
+}
+
+/// Whether the file is a package's `__init__.py`, whose imports are what the package offers
+/// under its own name.
+fn is_package_init(rel_path: &str) -> bool {
+    rel_path == "__init__.py" || rel_path.ends_with("/__init__.py")
+}
+
+/// The path relative imports in a file are resolved against: its module path, except that a
+/// package's `__init__.py`, whose module path is the package's own, still counts as a file
+/// *in* the package. `from .orders import Order` there means the package's `orders`.
+fn importer_path(rel_path: &str, prefix: &str) -> String {
+    if is_package_init(rel_path) {
+        join_path(prefix, "__init__")
+    } else {
+        prefix.to_string()
     }
 }
 
@@ -208,10 +267,18 @@ fn walk(node: Node, source: &[u8], prefix: &str, out: &mut Vec<SymbolDecl>) {
     for child in node.children(&mut cursor) {
         match child.kind() {
             "function_definition" => {
+                let accessor = accessor(child, source);
+                if accessor == Some(Accessor::Setter) {
+                    continue;
+                }
                 if let Some(name) = field_text(child, "name", source) {
                     push(
                         out,
-                        NodeKind::Function,
+                        // Read like an attribute, never called.
+                        match accessor {
+                            Some(Accessor::Getter) => NodeKind::Field,
+                            _ => NodeKind::Function,
+                        },
                         prefix,
                         name,
                         child,
@@ -243,6 +310,35 @@ fn walk(node: Node, source: &[u8], prefix: &str, out: &mut Vec<SymbolDecl>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accessor {
+    /// `@property`, `@cached_property`, `@functools.cached_property`.
+    Getter,
+    /// `@price.setter` / `@price.deleter`: a second body under the property's own name.
+    Setter,
+}
+
+/// Which half of a property a decorated `def` is, if either.
+fn accessor(definition: Node, source: &[u8]) -> Option<Accessor> {
+    let decorated = definition
+        .parent()
+        .filter(|p| p.kind() == "decorated_definition")?;
+    let mut cursor = decorated.walk();
+    let found = decorated
+        .children(&mut cursor)
+        .filter(|c| c.kind() == "decorator")
+        .filter_map(|c| c.named_child(0))
+        .find_map(|expression| {
+            let name = last_identifier_text(expression, source)?;
+            match name {
+                "setter" | "deleter" if expression.kind() == "attribute" => Some(Accessor::Setter),
+                _ if name.ends_with("property") => Some(Accessor::Getter),
+                _ => None,
+            }
+        });
+    found
+}
+
 /// The rightmost identifier-like leaf in a callee expression: `foo` for `foo()`, `method`
 /// for `t.method()` (an `attribute` node). Same structural, non-type-aware approach as
 /// every other adapter's `last_identifier_text`.
@@ -260,26 +356,34 @@ fn last_identifier_text<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
     result
 }
 
-/// Walks the same declaration shapes as `walk`, but descends into function/method bodies
-/// (which `walk` deliberately doesn't) to find `call`s, recording each as a `RefDecl`
-/// from the enclosing function. `current_fn` is `None` outside any function body,
-/// matching every other adapter's `collect_refs`; a call there is attributed to the
-/// module's own scope instead (see `collect_call`).
 /// Reads this file's `import` statements and its own top-level definitions into a
 /// `FileScope`.
 ///
 /// A name that no import introduces and this file doesn't define is `Opaque`: Python
 /// requires an import to reach another module, so the absence of one is real evidence
 /// that a same-named function elsewhere in the project isn't the target.
-fn build_scope(root: Node, source: &[u8], prefix: &str) -> FileScope {
+///
+/// An import further down — inside a function, or under `if TYPE_CHECKING:` — counts for the
+/// whole file as well.
+fn build_scope(root: Node, source: &[u8], prefix: &str, importer: &str) -> FileScope {
     let mut scope = FileScope::new(prefix, RefTarget::Opaque);
+    collect_nested_imports(root, source, importer, &mut scope);
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
-            "import_from_statement" => collect_from_import(child, source, prefix, &mut scope),
+            "import_from_statement" => collect_from_import(child, source, importer, &mut scope),
             "import_statement" => collect_plain_import(child, source, &mut scope),
             "function_definition" | "class_definition" => {
                 if let Some(name) = field_text(child, "name", source) {
+                    scope.declare_local(name);
+                }
+            }
+            "expression_statement" => {
+                if let Some(name) = find_child_of_kind(child, "assignment")
+                    .and_then(|a| a.child_by_field_name("left"))
+                    .filter(|left| left.kind() == "identifier")
+                    .and_then(|left| left.utf8_text(source).ok())
+                {
                     scope.declare_local(name);
                 }
             }
@@ -326,12 +430,20 @@ fn collect_from_import(statement: Node, source: &[u8], prefix: &str, scope: &mut
         if Some(name) == module_name {
             continue;
         }
-        let local = match name.kind() {
-            "aliased_import" => field_text(name, "alias", source),
-            _ => name.utf8_text(source).ok(),
-        };
-        if let Some(local) = local {
-            scope.add_import(local, &module);
+        match name.kind() {
+            "aliased_import" => {
+                if let (Some(alias), Some(original)) = (
+                    field_text(name, "alias", source),
+                    field_text(name, "name", source),
+                ) {
+                    scope.add_aliased_import(alias, original.replace('.', "::"), &module);
+                }
+            }
+            _ => {
+                if let Ok(local) = name.utf8_text(source) {
+                    scope.add_import(local, &module);
+                }
+            }
         }
     }
 }
@@ -366,6 +478,8 @@ fn collect_plain_import(statement: Node, source: &[u8], scope: &mut FileScope) {
 /// Turns an import's module reference into this adapter's `::` module path, resolving the
 /// leading dots of a relative import against the importing file's own package — one dot
 /// is that package, each further dot climbs one level out.
+///
+/// `prefix` is the importing file's path as `importer_path` gives it.
 fn python_module_path(node: Node, source: &[u8], prefix: &str) -> Option<String> {
     if node.kind() == "relative_import" {
         let mut package: Vec<&str> = prefix.split("::").filter(|s| !s.is_empty()).collect();
@@ -387,24 +501,444 @@ fn python_module_path(node: Node, source: &[u8], prefix: &str) -> Option<String>
     Some(node.utf8_text(source).ok()?.replace('.', "::"))
 }
 
-/// Where a call's callee points: a bare name this file imports or defines, `self.method()`
-/// (the enclosing class is defined here), or a call through an imported module name. A
-/// method call on anything else has a receiver with no static type to look up.
-fn call_target(callee: Node, source: &[u8], scope: &FileScope) -> RefTarget {
-    match callee.kind() {
-        "identifier" => callee
-            .utf8_text(source)
-            .map(|name| scope.bare(name))
-            .unwrap_or(RefTarget::Opaque),
-        "attribute" => match callee.child_by_field_name("object") {
-            Some(object) => match leftmost_identifier(object, source) {
-                Some("self") => scope.own(),
-                Some(name) => scope.qualified(name),
-                None => RefTarget::Opaque,
-            },
-            None => RefTarget::Opaque,
-        },
-        _ => RefTarget::Opaque,
+/// Every import below the top level, recorded first so a top-level one of the same name
+/// replaces it.
+fn collect_nested_imports(node: Node, source: &[u8], prefix: &str, scope: &mut FileScope) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "import_from_statement" => collect_from_import(child, source, prefix, scope),
+            "import_statement" => collect_plain_import(child, source, scope),
+            _ => collect_nested_imports(child, source, prefix, scope),
+        }
+    }
+}
+
+/// Records what each parameter and local variable in this file holds, where the code says
+/// so: an annotation (`order: Order`), or a construction (`order = Order()`,
+/// `with Client() as client`). Any other binding is recorded as unknown, which is still
+/// worth knowing: the name is then not the module-level or imported one it hides.
+///
+/// A module-level name is recorded only when its type is known. `scope` resolves the rest.
+fn collect_bindings(node: Node, source: &[u8], scope: &Range<usize>, out: &mut Bindings) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "function_definition" | "lambda" => {
+                let inner = child.byte_range();
+                if let Some(parameters) = child.child_by_field_name("parameters") {
+                    let mut each = parameters.walk();
+                    for parameter in parameters.named_children(&mut each) {
+                        bind_parameter(parameter, source, &inner, out);
+                    }
+                }
+                collect_bindings(child, source, &inner, out);
+                continue;
+            }
+            "assignment" => {
+                if let Some(left) = child.child_by_field_name("left") {
+                    let declared = child
+                        .child_by_field_name("type")
+                        .and_then(|t| annotated_type(t, source))
+                        .or_else(|| constructed_type(child.child_by_field_name("right")?, source));
+                    bind_target(left, declared, source, scope, out);
+                }
+            }
+            "named_expression" => {
+                if let Some(name) = child.child_by_field_name("name") {
+                    bind_target(name, None, source, scope, out);
+                }
+            }
+            "for_statement" | "for_in_clause" => {
+                if let Some(left) = child.child_by_field_name("left") {
+                    bind_target(left, None, source, scope, out);
+                }
+            }
+            // `with Client() as client`, `except Failure as error`.
+            "as_pattern" => {
+                if let Some(alias) = child.child_by_field_name("alias") {
+                    let declared = child.named_child(0).and_then(|value| match value.kind() {
+                        "call" => constructed_type(value, source),
+                        _ => dotted_type(value, source),
+                    });
+                    bind_target(
+                        alias.named_child(0).unwrap_or(alias),
+                        declared,
+                        source,
+                        scope,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+        collect_bindings(child, source, scope, out);
+    }
+}
+
+fn bind_parameter(parameter: Node, source: &[u8], scope: &Range<usize>, out: &mut Bindings) {
+    let name = match parameter.kind() {
+        "identifier" => Some(parameter),
+        "default_parameter" | "typed_default_parameter" => parameter.child_by_field_name("name"),
+        // `name: Type`, `*args: Type`.
+        "typed_parameter" => parameter.named_child(0),
+        "list_splat_pattern" | "dictionary_splat_pattern" => parameter.named_child(0),
+        _ => None,
+    };
+    let Some(text) = name
+        .filter(|n| n.kind() == "identifier")
+        .and_then(|n| n.utf8_text(source).ok())
+    else {
+        return;
+    };
+    let declared = parameter
+        .child_by_field_name("type")
+        .and_then(|t| annotated_type(t, source));
+    out.add(text, scope.clone(), parameter.start_byte(), declared);
+}
+
+/// Binds every name an assignment target holds: `a`, or each of `a, (b, c)`.
+fn bind_target(
+    target: Node,
+    declared: Option<String>,
+    source: &[u8],
+    scope: &Range<usize>,
+    out: &mut Bindings,
+) {
+    match target.kind() {
+        "identifier" => {
+            // The whole file starts at byte 0 and no function does, unless the file is
+            // nothing but that function.
+            let at_module_level = target_is_module_level(target);
+            if at_module_level && declared.is_none() {
+                return;
+            }
+            if let Ok(name) = target.utf8_text(source) {
+                out.add(name, scope.clone(), target.start_byte(), declared);
+            }
+        }
+        "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+            let mut cursor = target.walk();
+            for part in target.named_children(&mut cursor) {
+                bind_target(part, None, source, scope, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn target_is_module_level(node: Node) -> bool {
+    let mut at = node.parent();
+    while let Some(ancestor) = at {
+        if matches!(ancestor.kind(), "function_definition" | "lambda") {
+            return false;
+        }
+        at = ancestor.parent();
+    }
+    true
+}
+
+/// The class an annotation names: `Order` for `Order`, `"Order"`, `Order | None`,
+/// `Optional[Order]` and `models.Order` (as `models::Order`). `None` for a container
+/// (`list[Order]`), whose methods are the container's.
+fn annotated_type(annotation: Node, source: &[u8]) -> Option<String> {
+    match annotation.kind() {
+        "type" => annotated_type(annotation.named_child(0)?, source),
+        "identifier" | "attribute" => dotted_type(annotation, source),
+        "string" => {
+            let text = python_string_text(annotation, source)?;
+            let text = text.split('|').next()?.trim();
+            let is_path = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+            is_path.then(|| text.replace('.', "::"))
+        }
+        "binary_operator" => {
+            let left = annotation.child_by_field_name("left")?;
+            match left.kind() {
+                "none" => annotated_type(annotation.child_by_field_name("right")?, source),
+                _ => annotated_type(left, source),
+            }
+        }
+        // `Optional[Order]` parses as a generic type in an annotation and as a subscript
+        // anywhere else.
+        "generic_type" | "subscript" => {
+            let outer = dotted_type(annotation.named_child(0)?, source)?;
+            if outer.rsplit("::").next() != Some("Optional") {
+                return None;
+            }
+            let argument = annotation.named_child(1)?;
+            match argument.kind() {
+                "type_parameter" => annotated_type(argument.named_child(0)?, source),
+                _ => annotated_type(argument, source),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `models.Order` as `models::Order`; `None` for anything but plain names and dots.
+fn dotted_type(node: Node, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" => node.utf8_text(source).ok().map(str::to_string),
+        "attribute" => {
+            let object = dotted_type(node.child_by_field_name("object")?, source)?;
+            Some(format!(
+                "{object}::{}",
+                field_text(node, "attribute", source)?
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The class a value is an instance of, when it is written as a construction: `Order(..)`,
+/// `models.Order(..)`. Classes are capitalized by a convention close to universal; a
+/// lowercase callee is a function returning who knows what.
+fn constructed_type(value: Node, source: &[u8]) -> Option<String> {
+    if value.kind() == "await" {
+        return constructed_type(value.named_child(0)?, source);
+    }
+    if value.kind() != "call" {
+        return None;
+    }
+    let name = dotted_type(value.child_by_field_name("function")?, source)?;
+    let class = name.rsplit("::").next()?;
+    starts_uppercase(class).then_some(name)
+}
+
+fn starts_uppercase(text: &str) -> bool {
+    text.trim_start_matches('_')
+        .chars()
+        .next()
+        .is_some_and(char::is_uppercase)
+}
+
+/// Records the type of each `self.<name>` this file's classes state: `self.money = money`
+/// for a typed parameter, `self.client = Client()`, `self.x: T`, or a class-level `x: T`.
+///
+/// Keyed by attribute name across the file. A name two classes give different types is no
+/// evidence, and maps to `None`.
+fn collect_attribute_types(
+    node: Node,
+    source: &[u8],
+    bindings: &Bindings,
+    out: &mut HashMap<String, Option<String>>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "assignment" {
+            if let Some(name) = child
+                .child_by_field_name("left")
+                .and_then(|left| own_attribute(left, source))
+            {
+                let right = child.child_by_field_name("right");
+                let declared = child
+                    .child_by_field_name("type")
+                    .and_then(|t| annotated_type(t, source))
+                    .or_else(|| constructed_type(right?, source))
+                    .or_else(|| {
+                        let value = right.filter(|r| r.kind() == "identifier")?;
+                        bindings
+                            .get(value.utf8_text(source).ok()?, value.start_byte())?
+                            .map(str::to_string)
+                    });
+                match out.get(name) {
+                    // `self.client = None` in one place doesn't contradict another.
+                    Some(Some(_)) if declared.is_none() => {}
+                    Some(Some(known)) if declared.as_ref() != Some(known) => {
+                        out.insert(name.to_string(), None);
+                    }
+                    Some(_) => {}
+                    None if declared.is_some() => {
+                        out.insert(name.to_string(), declared);
+                    }
+                    None => {}
+                }
+            }
+        }
+        collect_attribute_types(child, source, bindings, out);
+    }
+}
+
+/// `name` for a `self.name` target, or for a bare target directly in a class body.
+fn own_attribute<'a>(target: Node, source: &'a [u8]) -> Option<&'a str> {
+    match target.kind() {
+        "attribute" => {
+            let object = target.child_by_field_name("object")?;
+            (object.utf8_text(source) == Ok("self"))
+                .then(|| field_text(target, "attribute", source))?
+        }
+        "identifier" => {
+            // assignment -> expression_statement -> block -> class_definition
+            let block = target.parent()?.parent()?.parent()?;
+            (block.parent()?.kind() == "class_definition").then(|| target.utf8_text(source).ok())?
+        }
+        _ => None,
+    }
+}
+
+/// Methods of Python's built-in types and files.
+const BUILTIN_METHODS: &[&str] = &[
+    "add",
+    "append",
+    "capitalize",
+    "clear",
+    "close",
+    "copy",
+    "count",
+    "decode",
+    "difference",
+    "discard",
+    "encode",
+    "endswith",
+    "extend",
+    "find",
+    "format",
+    "get",
+    "group",
+    "groups",
+    "index",
+    "insert",
+    "intersection",
+    "isdigit",
+    "items",
+    "join",
+    "keys",
+    "lower",
+    "lstrip",
+    "match",
+    "partition",
+    "pop",
+    "popitem",
+    "read",
+    "readline",
+    "readlines",
+    "remove",
+    "replace",
+    "reverse",
+    "rfind",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "search",
+    "seek",
+    "setdefault",
+    "sort",
+    "split",
+    "splitlines",
+    "startswith",
+    "strip",
+    "sub",
+    "title",
+    "union",
+    "update",
+    "upper",
+    "values",
+    "write",
+];
+
+/// The name and target of a bare name: what this file imports it as or defines it as.
+fn bare_ref(name: &str, file: &FileContext) -> (String, RefTarget) {
+    let original = file.scope.original_name(name);
+    match file.scope.bare(name) {
+        RefTarget::Module(module) => (format!("::{original}"), RefTarget::Module(module)),
+        target => (original.to_string(), target),
+    }
+}
+
+/// The name and target of `object.name`, called or read.
+fn attribute_ref(
+    object: Node,
+    name: &str,
+    is_call: bool,
+    source: &[u8],
+    place: &Place,
+    file: &FileContext,
+) -> (String, RefTarget) {
+    let untyped = || {
+        let target = match is_call {
+            false => RefTarget::Member,
+            true if BUILTIN_METHODS.contains(&name) => RefTarget::Builtin,
+            true => RefTarget::Opaque,
+        };
+        (name.to_string(), target)
+    };
+    match object.kind() {
+        "identifier" => {
+            let Ok(receiver) = object.utf8_text(source) else {
+                return untyped();
+            };
+            if let (true, Some(class)) = (matches!(receiver, "self" | "cls"), place.class) {
+                return (format!("{class}::{name}"), file.scope.own());
+            }
+            match file.bindings.get(receiver, object.start_byte()) {
+                Some(Some(declared)) => {
+                    typed_member_ref(declared, name, file).unwrap_or_else(untyped)
+                }
+                Some(None) => untyped(),
+                None => match file.scope.qualified(receiver) {
+                    // `Order.create()`, `json.dumps()`: the receiver, whatever it is, comes
+                    // from that module, and `name` is a member of it. A plain `import json`
+                    // names the module itself.
+                    RefTarget::Module(module) => {
+                        let original = file.scope.original_name(receiver);
+                        if is_module_name(original, &module) {
+                            (format!("::{name}"), RefTarget::Module(module))
+                        } else {
+                            (format!("{original}::{name}"), RefTarget::Module(module))
+                        }
+                    }
+                    _ => untyped(),
+                },
+            }
+        }
+        "attribute" => {
+            let own = object
+                .child_by_field_name("object")
+                .is_some_and(|o| o.utf8_text(source) == Ok("self"));
+            let declared = field_text(object, "attribute", source)
+                .filter(|_| own)
+                .and_then(|attribute| file.attributes.get(attribute));
+            if let Some(found) = declared.and_then(|d| typed_member_ref(d, name, file)) {
+                return found;
+            }
+            // `package.module.name`, where `package` is an imported module.
+            let head = leftmost_identifier(object, source).filter(|_| !own);
+            let imported = head.filter(|h| {
+                file.bindings.get(h, object.start_byte()).is_none()
+                    && matches!(file.scope.qualified(h), RefTarget::Module(m) if is_module_name(h, &m))
+            });
+            match imported.and_then(|_| dotted_type(object, source)) {
+                Some(path) => (format!("::{name}"), RefTarget::Module(path)),
+                None => untyped(),
+            }
+        }
+        // `Order().close()`, `super().close()`.
+        "call" => constructed_type(object, source)
+            .and_then(|declared| typed_member_ref(&declared, name, file))
+            .unwrap_or_else(untyped),
+        _ => untyped(),
+    }
+}
+
+/// Whether `name` was bound by `import name` rather than imported *from* `module`: that
+/// form records the module under its own path.
+fn is_module_name(name: &str, module: &str) -> bool {
+    module == name || module.split("::").next() == Some(name)
+}
+
+/// `name` as a member of the class `declared` (`Order`, `models::Order`), when this file
+/// imports or defines that class.
+fn typed_member_ref(declared: &str, name: &str, file: &FileContext) -> Option<(String, RefTarget)> {
+    let (head, class) = match declared.split_once("::") {
+        Some((head, rest)) => (head, rest.to_string()),
+        None => (declared, file.scope.original_name(declared).to_string()),
+    };
+    match file.scope.qualified(head) {
+        target @ RefTarget::Module(_) => Some((format!("{class}::{name}"), target)),
+        _ => None,
     }
 }
 
@@ -418,98 +952,307 @@ fn leftmost_identifier<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
     node.utf8_text(source).ok()
 }
 
+/// Walks the whole file, recording every call, attribute read and name use as a `RefDecl`
+/// from the symbol it stands in.
+///
+/// A function defined inside another is no symbol of its own (see `walk`): what it uses,
+/// the function around it depends on. Outside every function a use runs on import, and
+/// belongs to the module-level binding it initializes, or else to the module's own scope.
 fn collect_refs(
     node: Node,
     source: &[u8],
-    prefix: &str,
-    current_fn: Option<&str>,
-    scope: &FileScope,
+    place: &Place,
+    file: &FileContext,
     out: &mut Vec<RefDecl>,
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        match child.kind() {
-            "function_definition" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    let qualified = join_path(prefix, name);
-                    if let Some(body) = child.child_by_field_name("body") {
-                        collect_refs(body, source, prefix, Some(&qualified), scope, out);
-                    }
-                }
-            }
-            "call" => collect_call(child, source, prefix, current_fn, scope, out),
-            "class_definition" => {
-                if let (Some(name), Some(body)) = (
-                    field_text(child, "name", source),
-                    child.child_by_field_name("body"),
-                ) {
-                    let new_prefix = join_path(prefix, name);
-                    collect_refs(body, source, &new_prefix, current_fn, scope, out);
-                }
-            }
-            // At module level (`current_fn` is `None`) a binding's initializer is the
-            // only named thing its calls can belong to. Inside a function the enclosing
-            // function is the better answer, so nothing changes there.
-            "expression_statement" if current_fn.is_none() => {
-                match module_level_binding(child, source) {
-                    Some((name, assignment)) => {
-                        let qualified = join_path(prefix, name);
-                        collect_refs(assignment, source, prefix, Some(&qualified), scope, out);
-                    }
-                    None => collect_refs(child, source, prefix, current_fn, scope, out),
-                }
-            }
-            _ => {
-                collect_refs(child, source, prefix, current_fn, scope, out);
-            }
-        }
+        collect_node(child, source, place, file, out);
     }
 }
 
-/// One `call`'s references — the call itself and the calls hidden in its callee and
-/// arguments — for `collect_refs`.
-fn collect_call(
-    call: Node,
+fn collect_node(
+    node: Node,
     source: &[u8],
-    prefix: &str,
-    current_fn: Option<&str>,
-    scope: &FileScope,
+    place: &Place,
+    file: &FileContext,
     out: &mut Vec<RefDecl>,
 ) {
-    // Outside every function body the call runs on import: its caller is the module's
-    // own scope. Read from `scope`, not `prefix`, which a class body extends.
-    let module_scope = join_path(scope.module(), MODULE_SCOPE);
-    let from = current_fn.unwrap_or(&module_scope);
-    // A curried call (`register(name, get_styles)(handler)`) calls whatever the inner call
-    // returns, which has no name: the last identifier inside that callee is one of the
-    // inner call's arguments. The inner call is recorded by the recursion below.
-    if let Some(func) = call
-        .child_by_field_name("function")
-        .filter(|func| func.kind() != "call")
-    {
-        if let Some(name) = last_identifier_text(func, source) {
-            out.push(RefDecl {
-                from_qualified_path: from.to_string(),
-                to_name: name.to_string(),
-                kind: EdgeKind::Calls,
-                to_target: call_target(func, source, scope),
-            });
+    let mut record = |(to_name, to_target): (String, RefTarget), kind: EdgeKind| {
+        out.push(RefDecl {
+            // Read from `scope`, not `prefix`, which a class body extends.
+            from_qualified_path: place.function.map_or_else(
+                || join_path(file.scope.module(), MODULE_SCOPE),
+                str::to_string,
+            ),
+            to_name,
+            kind,
+            to_target,
+        })
+    };
+    match node.kind() {
+        // Imports are read by `build_scope` and `module_imports`.
+        "import_statement" | "import_from_statement" | "future_import_statement" => {}
+        "decorated_definition" => {
+            // What a decorator uses, the definition under it depends on.
+            let definition = node.child_by_field_name("definition");
+            let owner = definition
+                .and_then(|d| field_text(d, "name", source))
+                .map(|name| join_path(place.prefix, name));
+            let decorated = Place {
+                function: place.function.or(owner.as_deref()),
+                ..*place
+            };
+            let mut cursor = node.walk();
+            for part in node.children(&mut cursor) {
+                let place = if part.kind() == "decorator" {
+                    &decorated
+                } else {
+                    place
+                };
+                collect_node(part, source, place, file, out);
+            }
+        }
+        "function_definition" => {
+            let Some(name) = field_text(node, "name", source) else {
+                return;
+            };
+            let qualified = join_path(place.prefix, name);
+            let inner = Place {
+                function: place.function.or(Some(&qualified)),
+                ..*place
+            };
+            for field in ["parameters", "return_type", "body"] {
+                if let Some(part) = node.child_by_field_name(field) {
+                    collect_node(part, source, &inner, file, out);
+                }
+            }
+        }
+        "class_definition" => {
+            let Some(name) = field_text(node, "name", source) else {
+                return;
+            };
+            let qualified = join_path(place.prefix, name);
+            let path = place
+                .class
+                .map_or_else(|| name.to_string(), |outer| format!("{outer}::{name}"));
+            if let Some(bases) = node.child_by_field_name("superclasses") {
+                let class = Place {
+                    function: place.function.or(Some(&qualified)),
+                    ..*place
+                };
+                let mut cursor = bases.walk();
+                for base in bases.named_children(&mut cursor) {
+                    if let Some(target) = base_class_ref(base, source, file) {
+                        out.push(RefDecl {
+                            from_qualified_path: qualified.clone(),
+                            to_name: target.0,
+                            kind: EdgeKind::Extends,
+                            to_target: target.1,
+                        });
+                    } else {
+                        collect_node(base, source, &class, file, out);
+                    }
+                }
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                let inner = Place {
+                    prefix: &qualified,
+                    class: Some(&path),
+                    function: place.function,
+                };
+                collect_refs(body, source, &inner, file, out);
+            }
+        }
+        // At module level a binding's initializer is the only named thing its calls can
+        // belong to. Inside a function the enclosing function is the better answer.
+        "expression_statement" if place.function.is_none() => {
+            let owner =
+                module_level_binding(node, source).map(|(name, _)| join_path(place.prefix, name));
+            let inner = Place {
+                function: owner.as_deref(),
+                ..*place
+            };
+            collect_refs(node, source, &inner, file, out);
+        }
+        "call" => {
+            if let Some(callee) = node.child_by_field_name("function") {
+                match callee.kind() {
+                    "identifier" => {
+                        if let Ok(name) = callee.utf8_text(source) {
+                            if file.bindings.get(name, callee.start_byte()).is_none() {
+                                let (to_name, to_target) = bare_ref(name, file);
+                                if starts_uppercase(name)
+                                    && matches!(to_target, RefTarget::Module(_))
+                                {
+                                    let class = to_name.trim_start_matches("::");
+                                    record(
+                                        (format!("{class}::__init__"), to_target.clone()),
+                                        EdgeKind::Calls,
+                                    );
+                                }
+                                record((to_name, to_target), EdgeKind::Calls);
+                            }
+                        }
+                    }
+                    "attribute" => {
+                        if let (Some(object), Some(name)) = (
+                            callee.child_by_field_name("object"),
+                            field_text(callee, "attribute", source),
+                        ) {
+                            for found in super_refs(object, name, node, source, file) {
+                                record(found, EdgeKind::Calls);
+                            }
+                            record(
+                                attribute_ref(object, name, true, source, place, file),
+                                EdgeKind::Calls,
+                            );
+                            collect_node(object, source, place, file, out);
+                        }
+                    }
+                    // A curried call (`register(name)(handler)`) calls whatever the inner
+                    // call returns, which has no name; the inner call has.
+                    _ => collect_node(callee, source, place, file, out),
+                }
+            }
+            if let Some(arguments) = node.child_by_field_name("arguments") {
+                collect_node(arguments, source, place, file, out);
+            }
+        }
+        "attribute" => {
+            if let (Some(object), Some(name)) = (
+                node.child_by_field_name("object"),
+                field_text(node, "attribute", source),
+            ) {
+                record(
+                    attribute_ref(object, name, false, source, place, file),
+                    EdgeKind::References,
+                );
+                collect_node(object, source, place, file, out);
+            }
+        }
+        // The name of a keyword argument is the callee's, not this file's.
+        "keyword_argument" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                collect_node(value, source, place, file, out);
+            }
+        }
+        // A name used as a value: a callback, a type in an annotation, a class caught by an
+        // `except`. Only one this file imports or defines, and no local hides, counts.
+        "identifier" => {
+            if let Ok(name) = node.utf8_text(source) {
+                if !is_binding_position(node)
+                    && file.scope.knows(name)
+                    && file.bindings.get(name, node.start_byte()).is_none()
+                {
+                    record(bare_ref(name, file), EdgeKind::References);
+                }
+            }
+        }
+        _ => collect_refs(node, source, place, file, out),
+    }
+}
+
+/// Whether an identifier names what is being bound rather than something being used.
+fn is_binding_position(identifier: Node) -> bool {
+    identifier.parent().is_some_and(|parent| {
+        let field = match parent.kind() {
+            "assignment" | "for_statement" | "for_in_clause" => "left",
+            "default_parameter" | "typed_default_parameter" | "named_expression" => "name",
+            "parameters" | "lambda_parameters" => return true,
+            "typed_parameter" => return parent.named_child(0) == Some(identifier),
+            _ => return false,
+        };
+        parent.child_by_field_name(field) == Some(identifier)
+    })
+}
+
+/// The class a base in `class Order(Model)` names, when this file imports or defines it.
+/// `Generic[T]` and `metaclass=...` aren't names, and are left to the ordinary walk.
+fn base_class_ref(base: Node, source: &[u8], file: &FileContext) -> Option<(String, RefTarget)> {
+    let declared = dotted_type(base, source)?;
+    let (head, class) = match declared.split_once("::") {
+        Some((head, rest)) => (head, rest.to_string()),
+        None => (
+            declared.as_str(),
+            file.scope.original_name(&declared).to_string(),
+        ),
+    };
+    match file.scope.qualified(head) {
+        target @ RefTarget::Module(_) => Some((class, target)),
+        _ => None,
+    }
+}
+
+/// `super().name()`: the method as each base of the enclosing class has it.
+fn super_refs(
+    object: Node,
+    name: &str,
+    call: Node,
+    source: &[u8],
+    file: &FileContext,
+) -> Vec<(String, RefTarget)> {
+    let is_super = object.kind() == "call"
+        && object
+            .child_by_field_name("function")
+            .is_some_and(|f| f.utf8_text(source) == Ok("super"));
+    let mut at = call.parent().filter(|_| is_super);
+    while let Some(ancestor) = at {
+        if ancestor.kind() == "class_definition" {
+            let Some(bases) = ancestor.child_by_field_name("superclasses") else {
+                return Vec::new();
+            };
+            let mut cursor = bases.walk();
+            return bases
+                .named_children(&mut cursor)
+                .filter_map(|base| base_class_ref(base, source, file))
+                .map(|(class, target)| (format!("{class}::{name}"), target))
+                .collect();
+        }
+        at = ancestor.parent();
+    }
+    Vec::new()
+}
+
+/// What a package offers under its own name: everything its `__init__.py` imports from
+/// elsewhere, in the form the linker follows an import through (see `Reexports` in
+/// `impact_core::linker`). Always spelled `a as b`, so it stays a signpost: importing the
+/// package doesn't make its `__init__.py` a user of everything it passes on.
+fn package_reexports(root: Node, source: &[u8], prefix: &str, importer: &str) -> Vec<RefDecl> {
+    let from = join_path(prefix, MODULE_SCOPE);
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.children(&mut cursor) {
+        if statement.kind() != "import_from_statement" {
+            continue;
+        }
+        let module_node = statement.child_by_field_name("module_name");
+        let Some(module) = module_node.and_then(|m| python_module_path(m, source, importer)) else {
+            continue;
+        };
+        let mut inner = statement.walk();
+        for name in statement.named_children(&mut inner) {
+            let spelled = match name.kind() {
+                "wildcard_import" => Some("*".to_string()),
+                "dotted_name" if Some(name) != module_node => {
+                    name.utf8_text(source).ok().map(|n| format!("{n} as {n}"))
+                }
+                "aliased_import" => field_text(name, "name", source)
+                    .zip(field_text(name, "alias", source))
+                    .map(|(original, alias)| format!("{original} as {alias}")),
+                _ => None,
+            };
+            if let Some(to_name) = spelled {
+                out.push(RefDecl {
+                    from_qualified_path: from.clone(),
+                    to_name,
+                    kind: EdgeKind::Imports,
+                    to_target: RefTarget::Module(module.clone()),
+                });
+            }
         }
     }
-    // A chained call hides a whole call in its callee rather than its arguments:
-    // `build().charge()` calls `build` too. A curried callee is itself a call, and
-    // `collect_refs` only walks a node's children — handed the inner call, it would never
-    // see that call itself.
-    if let Some(callee) = call.child_by_field_name("function") {
-        if callee.kind() == "call" {
-            collect_call(callee, source, prefix, current_fn, scope, out);
-        } else {
-            collect_refs(callee, source, prefix, current_fn, scope, out);
-        }
-    }
-    if let Some(args) = call.child_by_field_name("arguments") {
-        collect_refs(args, source, prefix, current_fn, scope, out);
-    }
+    out
 }
 
 /// One `Imports` reference per top-level `import a.b` / `from a.b import x` in this module,
@@ -517,7 +1260,7 @@ fn collect_call(
 /// `MODULE_SCOPE`). Only top-level statements: an import inside a function runs when the
 /// function does, and one under `if TYPE_CHECKING:` never runs at all. A module outside
 /// this project has no module scope here to point at, so the linker drops it.
-fn module_imports(root: Node, source: &[u8], prefix: &str) -> Vec<RefDecl> {
+fn module_imports(root: Node, source: &[u8], prefix: &str, importer: &str) -> Vec<RefDecl> {
     let from = join_path(prefix, MODULE_SCOPE);
     let mut modules = Vec::new();
     let mut cursor = root.walk();
@@ -526,7 +1269,7 @@ fn module_imports(root: Node, source: &[u8], prefix: &str) -> Vec<RefDecl> {
             "import_from_statement" => {
                 if let Some(module) = statement
                     .child_by_field_name("module_name")
-                    .and_then(|m| python_module_path(m, source, prefix))
+                    .and_then(|m| python_module_path(m, source, importer))
                 {
                     modules.push(module);
                 }
@@ -539,7 +1282,8 @@ fn module_imports(root: Node, source: &[u8], prefix: &str) -> Vec<RefDecl> {
                         "aliased_import" => child.child_by_field_name("name"),
                         _ => None,
                     };
-                    if let Some(module) = name.and_then(|n| python_module_path(n, source, prefix)) {
+                    if let Some(module) = name.and_then(|n| python_module_path(n, source, importer))
+                    {
                         modules.push(module);
                     }
                 }
