@@ -2,15 +2,39 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-/// What makes a method comparable with an interface's method spec for structural
-/// satisfaction (see `Directories::implementations`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What tells a function from others of its name: for matching a method with an interface's
+/// method spec (see `Directories::implementations`), or a call with the overload it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodShape {
     /// The parameter and result types, in a form two methods agree on exactly when their
     /// signatures match. `None` when the adapter can't state it — for an interface's spec,
     /// that keeps the whole interface out of satisfaction matching, since a type matching
     /// only part of an interface's method set isn't an implementation of it.
     pub signature: Option<String>,
+    /// The type it is a member of, for a language whose types can have members declared in
+    /// any file. That type may turn out to be a namespace (`void shop::open() {}` in C++).
+    pub owner: Option<String>,
+    /// What it takes, for a language where the arguments' number and labels decide between
+    /// functions of one name.
+    pub takes: Option<Vec<ParameterShape>>,
+    /// Whether it is a type declared elsewhere that this only adds to or makes a special case
+    /// of: `extension Cart` in Swift, `struct Writer<int>` in C++.
+    pub is_partial: bool,
+    /// Whether only its own file can use it: `private` in Swift, `static` outside a class in
+    /// C++.
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterShape {
+    /// What a call has to name the argument, `_` for nothing.
+    pub label: String,
+    /// Whether a call can leave it out. `None` when only another declaration of the same
+    /// function says so.
+    pub is_optional: Option<bool>,
+    pub is_variadic: bool,
+    /// Whether its type says that it is a function.
+    pub is_function: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,29 +1,22 @@
-//! A Swift `LanguageAdapter`. Mirrors every other adapter's structure and scope
-//! boundaries (see `impact-lang-ts`'s module doc): functions, classes, and methods
-//! (`extract_symbols`), calls (`extract_references`), no contract detection
-//! (`extract_contract_refs` always returns empty — an honest empty result, not a stub).
+//! A Swift `LanguageAdapter`: types, protocols, functions, initializers, and the properties that run
+//! code (`extract_symbols`), and what they call, read and hand on (`extract_references`, see
+//! `references`). No contract detection: `extract_contract_refs` always returns nothing.
 //!
-//! Sequenced last of the five languages added in this batch, deliberately: `tree-sitter-
-//! swift` is community-maintained, not an official tree-sitter-org grammar, so it's the
-//! least battle-tested of the five — real parse-tree dumps were checked before writing
-//! any extraction code, same as every other adapter, and turned up one real API quirk:
-//! `call_expression` has no `function`/`arguments` fields at all (unlike most of this
-//! grammar family, where `function` at least exists even when other fields don't) — the
-//! callee is purely positional (`child(0)`), so this adapter recurses into the whole
-//! `call_expression` node generically rather than field-extracting its arguments,
-//! matching `impact-lang-kotlin`'s same defensive choice for the same reason.
+//! `import` names a whole module, never a symbol, and everything a module declares is in
+//! sight throughout it, so which file a name is declared in is for the linker to find (see
+//! `impact_core::visible`).
 //!
-//! Detects tests via XCTest's real convention: a `test`-prefixed method inside a class
-//! that inherits `XCTestCase` (found via the `inheritance_specifier` child every
-//! subclass/conformance produces) — not just any `test`-prefixed method anywhere, which
-//! would be too broad given how ordinary a word "test" is as a method-name prefix outside
-//! that specific context.
+//! Tests are recognized by XCTest's convention: a `test`-prefixed method of a class that
+//! inherits `XCTestCase`. The prefix alone would be too ordinary a word.
 
+mod references;
+
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use impact_core::{
-    ContractRef, EdgeKind, FileAst, FileScope, LanguageAdapter, NodeKind, RefDecl, RefTarget,
-    SymbolDecl,
+    ContractRef, FileAst, LanguageAdapter, MethodShape, NodeKind, ParameterShape, RefDecl,
+    SymbolDecl, MODULE_SCOPE,
 };
 use tree_sitter::Node;
 
@@ -59,32 +52,51 @@ impl LanguageAdapter for SwiftAdapter {
     }
 
     fn extract_symbols(&self, ast: &FileAst) -> Vec<SymbolDecl> {
-        let prefix = module_prefix(&ast.path);
-        let mut out = Vec::new();
-        walk(
-            ast.tree.root_node(),
-            ast.source.as_bytes(),
-            &prefix,
-            false,
-            &mut out,
-        );
-        out
+        // What the statements of a `main.swift` belong to, and those the parser lost the
+        // function around.
+        let module = SymbolDecl {
+            kind: NodeKind::Module,
+            qualified_path: module_scope(&ast.path),
+            line: 1,
+            end_line: 1,
+            is_test: false,
+            is_generated: false,
+            is_default_export: false,
+            is_abstract: false,
+            method: None,
+        };
+        let mut outline = outline(ast);
+        // A type is where it is declared, not where the same file adds to it.
+        let whole: HashSet<String> = outline
+            .iter()
+            .filter(|d| d.kind == NodeKind::Type && !is_extension(d.node))
+            .map(|d| d.path.clone())
+            .collect();
+        outline.retain(|d| !is_extension(d.node) || !whole.contains(&d.path));
+        let declared = outline.into_iter().map(|declared| SymbolDecl {
+            kind: declared.kind,
+            qualified_path: declared.path,
+            line: declared.node.start_position().row + 1,
+            end_line: declared.node.end_position().row + 1,
+            is_test: declared.is_test,
+            is_generated: false,
+            is_default_export: false,
+            is_abstract: false,
+            method: Some(MethodShape {
+                signature: None,
+                is_partial: is_extension(declared.node),
+                is_local: is_private(declared.node, &ast.source),
+                owner: declared.owner,
+                takes: declared
+                    .takes
+                    .map(|t| t.into_iter().map(|p| p.shape).collect()),
+            }),
+        });
+        std::iter::once(module).chain(declared).collect()
     }
 
     fn extract_references(&self, ast: &FileAst) -> Vec<RefDecl> {
-        let prefix = module_prefix(&ast.path);
-        let source = ast.source.as_bytes();
-        let scope = build_scope(ast.tree.root_node(), source, &prefix);
-        let mut out = Vec::new();
-        collect_refs(
-            ast.tree.root_node(),
-            source,
-            &prefix,
-            None,
-            &scope,
-            &mut out,
-        );
-        out
+        references::extract(ast, &outline(ast))
     }
 
     fn extract_contract_refs(&self, _ast: &FileAst) -> Vec<ContractRef> {
@@ -92,15 +104,289 @@ impl LanguageAdapter for SwiftAdapter {
     }
 }
 
+/// Something a file declares, outside any function.
+struct Declared<'t> {
+    node: Node<'t>,
+    kind: NodeKind,
+    path: String,
+    /// The type it is a member of.
+    owner: Option<String>,
+    /// What a function takes.
+    takes: Option<Vec<Parameter>>,
+    is_test: bool,
+}
+
+struct Parameter {
+    shape: ParameterShape,
+    type_name: String,
+}
+
+/// Every declaration of a file that is indexed.
+fn outline(ast: &FileAst) -> Vec<Declared<'_>> {
+    let mut outline = Outline {
+        source: &ast.source,
+        found: Vec::new(),
+    };
+    let prefix = module_prefix(&ast.path);
+    outline.declarations(ast.tree.root_node(), &prefix, None, false);
+    let mut found = outline.found;
+    tell_overloads_apart(&mut found);
+    found
+}
+
+struct Outline<'t> {
+    source: &'t str,
+    found: Vec<Declared<'t>>,
+}
+
+impl<'t> Outline<'t> {
+    /// `is_test_case` is whether the type around them inherits `XCTestCase`.
+    fn declarations(
+        &mut self,
+        around: Node<'t>,
+        prefix: &str,
+        owner: Option<&str>,
+        is_test_case: bool,
+    ) {
+        for node in named_children(around) {
+            let mut add = |kind: NodeKind, name: &str, takes: Option<Vec<Parameter>>| {
+                self.found.push(Declared {
+                    node,
+                    kind,
+                    path: join_path(prefix, name),
+                    owner: owner.map(str::to_string),
+                    is_test: is_test_case && takes.is_some() && name.starts_with("test"),
+                    takes,
+                });
+            };
+            match node.kind() {
+                "function_declaration" => {
+                    if let Some(name) = declared_name(node, self.source) {
+                        let takes = parameters(node, self.source);
+                        add(NodeKind::Function, name, Some(takes));
+                    }
+                }
+                "init_declaration" => {
+                    let takes = parameters(node, self.source);
+                    add(NodeKind::Function, "init", Some(takes));
+                }
+                "deinit_declaration" => add(NodeKind::Function, "deinit", Some(Vec::new())),
+                "subscript_declaration" => {
+                    let takes = parameters(node, self.source);
+                    add(NodeKind::Function, "subscript", Some(takes));
+                }
+                "class_declaration" => {
+                    let Some(name) = declared_name(node, self.source) else {
+                        continue;
+                    };
+                    let path = name.replace('.', "::");
+                    add(NodeKind::Type, &path, None);
+                    if let Some(body) = node.child_by_field_name("body") {
+                        let is_test_case = supertypes(node, self.source).contains(&"XCTestCase");
+                        let own = last_name(name);
+                        self.declarations(body, &join_path(prefix, &path), Some(own), is_test_case);
+                    }
+                }
+                "protocol_declaration" => {
+                    if let Some(name) = declared_name(node, self.source) {
+                        add(NodeKind::Trait, name, None);
+                    }
+                }
+                "property_declaration" if runs_code(node) => {
+                    if let Some(name) = declared_name(node, self.source) {
+                        add(NodeKind::Field, name, None);
+                    }
+                }
+                // A declaration the parser stumbled over still has the ones after it.
+                "ERROR" => self.declarations(node, prefix, owner, is_test_case),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Swift lets functions share a name when a call tells them apart. Each gets what it is
+/// called with behind its name, `index[(of:in:)]`, and the types too where that isn't enough.
+fn tell_overloads_apart(found: &mut [Declared]) {
+    let labels = |p: &Parameter| format!("{}:", p.shape.label);
+    let types = |p: &Parameter| format!("{}: {}", p.shape.label, p.type_name);
+    // What each is called with, without the types and with them.
+    let taken: Vec<[Option<String>; 2]> = found
+        .iter()
+        .map(|d| [taken(d, labels, ""), taken(d, types, ", ")])
+        .collect();
+    let mut signatures: HashMap<&str, Vec<&[Option<String>; 2]>> = HashMap::new();
+    for (declared, own) in found.iter().zip(&taken) {
+        let shared = signatures.entry(&declared.path).or_default();
+        // The same function can be written once for each platform.
+        if !shared.contains(&own) {
+            shared.push(own);
+        }
+    }
+    let paths: Vec<Option<String>> = found
+        .iter()
+        .zip(&taken)
+        .map(|(declared, own)| {
+            let shared = signatures.get(declared.path.as_str())?;
+            if shared.len() < 2 {
+                return None;
+            }
+            let alike = shared.iter().filter(|other| other[0] == own[0]).count();
+            let taken = own[usize::from(alike > 1)].as_ref()?;
+            Some(format!("{}[{taken}]", declared.path))
+        })
+        .collect();
+    for (declared, path) in found.iter_mut().zip(paths) {
+        if let Some(path) = path {
+            declared.path = path;
+        }
+    }
+}
+
+fn taken(of: &Declared, show: impl Fn(&Parameter) -> String, between: &str) -> Option<String> {
+    let shown: Vec<String> = of.takes.as_ref()?.iter().map(show).collect();
+    Some(format!("({})", shown.join(between)))
+}
+
+/// The parameters of a function. The grammar puts a default value behind its parameter,
+/// not in it.
+fn parameters(function: Node, source: &str) -> Vec<Parameter> {
+    let mut found: Vec<Parameter> = Vec::new();
+    let mut cursor = function.walk();
+    let is_subscript = function.kind() == "subscript_declaration";
+    for child in function.children(&mut cursor) {
+        // Not by the grammar's name for a default value, which it can fail to read.
+        if text(child, source).starts_with('=') {
+            if let Some(parameter) = found.last_mut() {
+                parameter.shape.is_optional = Some(true);
+            }
+        }
+        if child.kind() != "parameter" {
+            continue;
+        }
+        let names: Vec<Node> = named_children(child)
+            .into_iter()
+            .filter(|c| c.kind() == "simple_identifier")
+            .collect();
+        let Some(label) = names.first() else {
+            continue;
+        };
+        let label = match is_subscript && names.len() == 1 {
+            true => "_",
+            false => text(*label, source),
+        };
+        let type_name = named_children(child)
+            .into_iter()
+            .rfind(|c| c.kind() != "simple_identifier")
+            .map(|c| text(c, source).split_whitespace().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let is_variadic = text(child, source).trim_end().ends_with("...")
+            || child.next_sibling().is_some_and(|n| n.kind() == "...");
+        found.push(Parameter {
+            shape: ParameterShape {
+                label: label.trim_matches('`').to_string(),
+                is_optional: Some(false),
+                is_variadic,
+                is_function: holds_function(child),
+            },
+            // `::` separates the parts of a path.
+            type_name: type_name.join(" ").replace("::", "."),
+        });
+    }
+    found
+}
+
+/// Whether a property does more than hold a value: it is computed, watched, or set to what a
+/// call gives. Only those are indexed.
+fn runs_code(property: Node) -> bool {
+    named_children(property).into_iter().any(|child| {
+        matches!(child.kind(), "computed_property" | "willset_didset_block") || contains_call(child)
+    })
+}
+
+fn holds_function(node: Node) -> bool {
+    node.kind() == "function_type" || named_children(node).into_iter().any(holds_function)
+}
+
+fn contains_call(node: Node) -> bool {
+    is_call(node) || named_children(node).into_iter().any(contains_call)
+}
+
+fn is_private(declaration: Node, source: &str) -> bool {
+    child_of_kind(declaration, "modifiers")
+        .map(named_children)
+        .into_iter()
+        .flatten()
+        .any(|m| matches!(text(m, source), "private" | "fileprivate"))
+}
+
+/// `extension Cart`, which the grammar takes for a class of that name.
+fn is_extension(declaration: Node) -> bool {
+    declaration.kind() == "class_declaration"
+        && declaration
+            .child_by_field_name("declaration_kind")
+            .is_some_and(|k| k.kind() == "extension")
+}
+
+/// Whether it is a call, and not a subscript, which the grammar gives the same shape.
+fn is_call(node: Node) -> bool {
+    match node.kind() {
+        "constructor_expression" => true,
+        "call_expression" => !child_of_kind(node, "call_suffix")
+            .and_then(|suffix| child_of_kind(suffix, "value_arguments"))
+            .and_then(|arguments| arguments.child(0))
+            .is_some_and(|first| first.kind() == "["),
+        _ => false,
+    }
+}
+
+/// The name of a type, `Outer.Inner` in `extension Outer.Inner<Int>`, of a function, or of
+/// the first thing a property declares.
+fn declared_name<'a>(declaration: Node, source: &'a str) -> Option<&'a str> {
+    let name = declaration.child_by_field_name("name")?;
+    let name = match name.kind() {
+        "pattern" => first_identifier(name)?,
+        _ => name,
+    };
+    let written = text(name, source);
+    let written = written.split('<').next().filter(|w| !w.is_empty());
+    Some(written.unwrap_or(text(name, source)).trim())
+}
+
+fn first_identifier(node: Node) -> Option<Node> {
+    if node.kind() == "simple_identifier" {
+        return Some(node);
+    }
+    named_children(node).into_iter().find_map(first_identifier)
+}
+
+/// The classes and protocols a type's declaration names, each by its last name.
+fn supertypes<'a>(declaration: Node, source: &'a str) -> Vec<&'a str> {
+    named_children(declaration)
+        .into_iter()
+        .filter(|c| c.kind() == "inheritance_specifier")
+        .filter_map(|c| c.child_by_field_name("inherits_from"))
+        .map(|c| last_name(text(c, source)))
+        .collect()
+}
+
+/// `Inner` in `Outer.Inner<Int>`.
+fn last_name(written: &str) -> &str {
+    let name = written.split('<').next().unwrap_or(written);
+    name.rsplit('.').next().unwrap_or(name).trim()
+}
+
 /// Derives a module path from a file path relative to the project root, e.g.
-/// `Sources/Payment/Service.swift` -> `Payment::Service`. Same approximation and
-/// rationale as every other adapter's `module_prefix`: doesn't follow Swift Package
-/// Manager target boundaries or module maps — good enough for structural blast-radius.
+/// `Sources/Payment/Service.swift` -> `Sources::Payment::Service`. Doesn't follow Swift
+/// Package Manager's targets.
 fn module_prefix(rel_path: &str) -> String {
-    let path = rel_path.replace('\\', "/");
-    let path = path.strip_suffix(".swift").unwrap_or(&path);
+    let path = rel_path.strip_suffix(".swift").unwrap_or(rel_path);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segments.join("::")
+}
+
+fn module_scope(rel_path: &str) -> String {
+    join_path(&module_prefix(rel_path), MODULE_SCOPE)
 }
 
 fn join_path(prefix: &str, name: &str) -> String {
@@ -111,284 +397,19 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn field_text<'a>(node: Node, field: &str, source: &'a [u8]) -> Option<&'a str> {
-    node.child_by_field_name(field)?.utf8_text(source).ok()
+fn text<'a>(node: Node, source: &'a str) -> &'a str {
+    source.get(node.byte_range()).unwrap_or_default()
 }
 
-fn push(
-    out: &mut Vec<SymbolDecl>,
-    kind: NodeKind,
-    prefix: &str,
-    name: &str,
-    node: Node,
-    is_test: bool,
-) {
-    out.push(SymbolDecl {
-        kind,
-        qualified_path: join_path(prefix, name),
-        line: node.start_position().row + 1,
-        end_line: node.end_position().row + 1,
-        is_test,
-        is_generated: false,
-        is_default_export: false,
-        is_abstract: false,
-        method: None,
-    });
-}
-
-/// Whether `class_decl` conforms to/inherits `XCTestCase`, via its `inheritance_specifier`
-/// children (Swift doesn't distinguish superclass from protocol conformance
-/// syntactically, so this matches either).
-fn inherits_xctest_case(class_decl: Node, source: &[u8]) -> bool {
-    let mut cursor = class_decl.walk();
-    let inherits = class_decl.children(&mut cursor).any(|c| {
-        c.kind() == "inheritance_specifier" && last_identifier_text(c, source) == Some("XCTestCase")
-    });
-    inherits
-}
-
-/// The rightmost identifier-like leaf in an expression: `foo` for `foo()`, `method` for
-/// `t.method()`, `XCTestCase` for an inheritance specifier. Same structural,
-/// non-type-aware approach as every other adapter's `last_identifier_text`.
-fn last_identifier_text<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
-    if matches!(node.kind(), "simple_identifier" | "type_identifier") {
-        return node.utf8_text(source).ok();
-    }
+fn named_children(node: Node) -> Vec<Node> {
     let mut cursor = node.walk();
-    let mut result = None;
-    for child in node.children(&mut cursor) {
-        if let Some(text) = last_identifier_text(child, source) {
-            result = Some(text);
-        }
-    }
-    result
+    let found = node
+        .named_children(&mut cursor)
+        .filter(|c| !matches!(c.kind(), "comment" | "multiline_comment"))
+        .collect();
+    found
 }
 
-/// Walks top-level declarations and class bodies, extracting one `SymbolDecl` per
-/// function, class, and method (Swift reuses `function_declaration` for both, so no
-/// separate method-kind handling is needed — just recursion into a class's `body`).
-/// Doesn't descend into function bodies — nested declarations are out of scope, matching
-/// every other adapter's `walk`. `in_xctest_case` tracks whether the current class
-/// inherits `XCTestCase`, for `test`-prefixed method detection.
-fn walk(node: Node, source: &[u8], prefix: &str, in_xctest_case: bool, out: &mut Vec<SymbolDecl>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "function_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    let is_test = in_xctest_case && name.starts_with("test");
-                    push(out, NodeKind::Function, prefix, name, child, is_test);
-                }
-            }
-            "class_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    push(out, NodeKind::Type, prefix, name, child, false);
-                    if let Some(body) = child.child_by_field_name("body") {
-                        let new_prefix = join_path(prefix, name);
-                        let is_xctest = inherits_xctest_case(child, source);
-                        walk(body, source, &new_prefix, is_xctest, out);
-                    }
-                }
-            }
-            "property_declaration" => {
-                if let Some(name) = top_level_binding(child, source) {
-                    push(out, NodeKind::Field, prefix, name, child, false);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Walks the same declaration shapes as `walk`, but descends into function/method bodies
-/// (which `walk` deliberately doesn't) to find `call_expression`s, recording each as a
-/// `RefDecl` from the enclosing function. `current_fn` is `None` outside any function
-/// body, matching every other adapter's `collect_refs`.
-/// A top-level property whose initializer *calls* something runs that call when the
-/// module loads, which makes the property a call site with a name — the only name there
-/// is to attribute the call to, since no function encloses it. Without this,
-/// `val CLIENT = buildClient()` disappeared from `buildClient`'s blast radius.
-///
-/// A property that calls nothing (`val LIMIT = 10`) isn't a call site and isn't indexed:
-/// this is about not losing edges, not about cataloguing constants.
-///
-/// The name is the first identifier under the declaration's binding pattern, which a real
-/// parse-tree dump confirms comes before the `=` and so before the callee's own
-/// identifier — this must not pick up `compute` from `val STARTUP = compute()`.
-fn top_level_binding<'a>(declaration: Node<'a>, source: &'a [u8]) -> Option<&'a str> {
-    let mut value_runs_a_call = false;
-    let mut past_equals = false;
-    let mut cursor = declaration.walk();
-    for child in declaration.children(&mut cursor) {
-        if child.kind() == "=" {
-            past_equals = true;
-            continue;
-        }
-        if past_equals && contains_call(child) {
-            value_runs_a_call = true;
-            break;
-        }
-    }
-    if !value_runs_a_call {
-        return None;
-    }
-    let mut cursor = declaration.walk();
-    for child in declaration.children(&mut cursor) {
-        if child.kind() == "=" {
-            break;
-        }
-        if let Some(name) = first_identifier(child, source) {
-            return Some(name);
-        }
-    }
-    None
-}
-
-/// The first identifier-like leaf in a subtree.
-fn first_identifier<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
-    if matches!(node.kind(), "identifier" | "simple_identifier") {
-        return node.utf8_text(source).ok();
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = first_identifier(child, source) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Whether this subtree performs a call — the test for "does this initializer do work?".
-fn contains_call(node: Node) -> bool {
-    if node.kind() == "call_expression" {
-        return true;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if contains_call(child) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Reads this file's top-level declarations, and every method its types declare, into a
-/// `FileScope`.
-///
-/// Swift is the one language here whose unresolved names stay `Unscoped` rather than
-/// `Opaque`: `import` names a whole module (Foundation, another framework), never a
-/// symbol, and everything declared at a module's top level is visible throughout it
-/// without ceremony. So a bare `prune(x)` really might be the `prune` in another file,
-/// and the linker's structural tiers are the best evidence available rather than a guess
-/// standing in for evidence.
-///
-/// What's declared here isn't only each file's top-level names, though — it's every
-/// method every type in this file declares too, recursing into a type's body (and any
-/// type nested inside it) the same way `walk` does. Swift's single most common calling
-/// convention is an *implicit*-self call: `helper()` from another method of the same
-/// type, with no `self.` prefix required (unlike `self.helper()`, which already resolved
-/// correctly via `FileScope::own()` — this is about the bare spelling only). Without
-/// this, a bare implicit-self call to a method declared two lines away fell through to
-/// `Unscoped` and was resolved as if it named something in a completely different file —
-/// and in a large project, a short, ordinary method name (`connect`, `parse`, `value`)
-/// has no shortage of unrelated same-named matches elsewhere to collide with.
-fn build_scope(root: Node, source: &[u8], prefix: &str) -> FileScope {
-    let mut scope = FileScope::new(prefix, RefTarget::Unscoped);
-    declare_scope_names(root, source, &mut scope);
-    scope
-}
-
-fn declare_scope_names(node: Node, source: &[u8], scope: &mut FileScope) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "function_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    scope.declare_local(name);
-                }
-            }
-            "class_declaration" | "protocol_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    scope.declare_local(name);
-                }
-                if let Some(body) = child.child_by_field_name("body") {
-                    declare_scope_names(body, source, scope);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Where a call's callee points: `self.method()` is this file's own module, a bare name
-/// falls through to module-wide resolution, and a call on any other receiver has no type
-/// this adapter can look up.
-fn call_target(callee: Node, source: &[u8], scope: &FileScope) -> RefTarget {
-    let Ok(text) = callee.utf8_text(source) else {
-        return RefTarget::Opaque;
-    };
-    match text.split_once('.') {
-        None => scope.bare(text.trim()),
-        Some(("self", _)) => scope.own(),
-        Some((receiver, _)) => scope.qualified(receiver.trim()),
-    }
-}
-
-fn collect_refs(
-    node: Node,
-    source: &[u8],
-    prefix: &str,
-    current_fn: Option<&str>,
-    scope: &FileScope,
-    out: &mut Vec<RefDecl>,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "function_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    let qualified = join_path(prefix, name);
-                    if let Some(body) = child.child_by_field_name("body") {
-                        collect_refs(body, source, prefix, Some(&qualified), scope, out);
-                    }
-                }
-            }
-            "call_expression" => {
-                if let (Some(from), Some(func)) = (current_fn, child.child(0)) {
-                    if let Some(name) = last_identifier_text(func, source) {
-                        out.push(RefDecl {
-                            from_qualified_path: from.to_string(),
-                            to_name: name.to_string(),
-                            kind: EdgeKind::Calls,
-                            to_target: call_target(func, source, scope),
-                        });
-                    }
-                }
-                collect_refs(child, source, prefix, current_fn, scope, out);
-            }
-            "class_declaration" => {
-                if let (Some(name), Some(body)) = (
-                    field_text(child, "name", source),
-                    child.child_by_field_name("body"),
-                ) {
-                    let new_prefix = join_path(prefix, name);
-                    collect_refs(body, source, &new_prefix, current_fn, scope, out);
-                }
-            }
-            // At the top level (`current_fn` is `None`) a property's initializer is the
-            // only named thing its calls can belong to.
-            "property_declaration" if current_fn.is_none() => {
-                match top_level_binding(child, source) {
-                    Some(name) => {
-                        let qualified = join_path(prefix, name);
-                        collect_refs(child, source, prefix, Some(&qualified), scope, out);
-                    }
-                    None => collect_refs(child, source, prefix, current_fn, scope, out),
-                }
-            }
-            _ => {
-                collect_refs(child, source, prefix, current_fn, scope, out);
-            }
-        }
-    }
+fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    named_children(node).into_iter().find(|c| c.kind() == kind)
 }

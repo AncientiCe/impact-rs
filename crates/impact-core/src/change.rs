@@ -71,8 +71,25 @@ pub struct ParseChangeError {
     pub input: String,
 }
 
+/// The words of a description. What tells a function from its overloads can have spaces in it
+/// and is still one word: `Slice::Slice[(const char*,int)]`.
+fn words(input: &str) -> Vec<&str> {
+    let mut depth = 0_usize;
+    input
+        .split(move |c: char| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && c.is_whitespace()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
 pub fn parse_change(input: &str) -> Result<ChangeSpec, ParseChangeError> {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let tokens = words(input);
     let err = || ParseChangeError {
         input: input.to_string(),
     };

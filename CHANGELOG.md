@@ -18,6 +18,14 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
   members belong to its class: `Cart::of`.
 - Kotlin: operators and delegates count as callers of the `operator` functions behind them
   (`invoke`, `getValue`, `provideDelegate`), and so do functions handed on as `Cart::of`.
+- Swift: initializers, `deinit`, subscripts, protocols and properties that run code are
+  indexed, and what they call counts. `Cart(rows: rows)`, `.init(rows: rows)` and
+  `@Setting(name: "limit") var limit = 3` are calls of the initializer they fit. Reading a
+  computed property, `cart.total` or `.standard`, makes a dependent.
+- C++: `new Block(contents)`, `Block block(contents)` and a constructor's initializer list
+  are calls of the constructor they fit, and a function handed on (`&DropBlock`) is used.
+- C++: each GoogleTest `TEST(...)` and Catch2 `TEST_CASE("...")` or `SCENARIO("...")` block is
+  a test of its own, named `BlockTest.Empty` or by its title, and listed as an affected test.
 
 ### Changed
 
@@ -40,8 +48,20 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
   four projects, the callers listed as `heuristic` went from 1,044 to 36, while the share of
   real callers found went from 93-100% to 100%.
 
+- Swift and C++: a name goes to what the code there can see: a member of the types around it
+  or of what they extend, a function outside every type, or a member of the type or namespace
+  in front of it. Together with the changes below, on 200 functions each of six projects, the
+  share of real callers found went from 32-93% to 95-100%.
+- Swift and C++: overloads are separate symbols, shown as `Cart::index[(of:)]` and
+  `Block::Read[(int,int)]`. A call goes to those that take its argument labels, or in C++ as
+  many arguments as it has. `Cart::index` in `--change` still means all of them.
+
 ### Fixed
 
+- Swift: `tokens[index]` is no longer a call of a function named `tokens`.
+- C++: code behind an include guard or any other `#if` is indexed, and so is code in
+  `extern "C"`. Macros in a declaration (`class LEVELDB_EXPORT Slice`,
+  `void Lock() LOCKS_REQUIRED(mutex_)`) no longer hide it or get taken for functions.
 - A source file that isn't valid UTF-8 no longer stops the whole project from being indexed.
 - Go: a package no longer includes the packages in the folders below it.
 - Go: methods of a generic type (`func (l *List[T]) Append`) belong to the type, not to its

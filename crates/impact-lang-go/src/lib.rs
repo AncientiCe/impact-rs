@@ -333,6 +333,7 @@ fn walk(
                         if let Some(symbol) = out.last_mut() {
                             symbol.method = Some(MethodShape {
                                 signature: signature(child, source),
+                                ..MethodShape::default()
                             });
                         }
                     }
@@ -366,6 +367,7 @@ fn walk(
                         symbol.is_abstract = true;
                         symbol.method = Some(MethodShape {
                             signature: signature(spec.node, source),
+                            ..MethodShape::default()
                         });
                     }
                 }

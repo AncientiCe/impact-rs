@@ -754,3 +754,361 @@ fn kotlin_property_of_the_same_name_leaves_an_extension_its_callers() {
         exact(&["Extensions::twice"])
     );
 }
+
+/// Every pair of functions in `cart.position(of:)` and `cart.position(where:)` was one symbol, with
+/// the callers of both. What a call names its arguments tells them apart.
+#[test]
+fn swift_overloads_are_told_apart_by_their_argument_labels() {
+    let project = Project::index("swift_overloads");
+    let probable = |paths: &[&str]| -> Vec<(String, String)> {
+        paths
+            .iter()
+            .map(|p| (p.to_string(), "Probable".to_string()))
+            .collect()
+    };
+    let cart = "Sources::Shop::Cart::Cart";
+    assert_eq!(
+        project.direct(&format!("{cart}::position[(of:)]")),
+        probable(&["Checkout::open"])
+    );
+    // A closure behind the parentheses is given without its label.
+    assert_eq!(
+        project.direct(&format!("{cart}::position[(where:)]")),
+        probable(&["Checkout::reopen"])
+    );
+    // Without labels, both are meant.
+    assert_eq!(
+        project.direct(&format!("{cart}::position")),
+        probable(&["Checkout::open", "Checkout::reopen"])
+    );
+    // Only one takes any number of rows. The other two differ in nothing but types.
+    assert_eq!(
+        project.direct(&format!("{cart}::add[(_:_:)]")),
+        probable(&["Checkout::fill"])
+    );
+    assert_eq!(
+        project.direct(&format!("{cart}::add[(_: Row, at: Int)]")),
+        vec![]
+    );
+}
+
+#[test]
+fn swift_initializers_are_read_and_called_by_their_type() {
+    let project = Project::index("swift_overloads");
+    let cart = "Sources::Shop::Cart::Cart";
+    assert_eq!(
+        project.direct("Sources::Shop::Helpers::checked"),
+        exact(&["Cart::init[(rows:)]"])
+    );
+    assert_eq!(
+        project.direct(&format!("{cart}::init[(rows:)]")),
+        exact(&["Cart::init[(id:cached:)]", "Checkout::open"])
+    );
+    assert_eq!(
+        project.direct(&format!("{cart}::init[(id:cached:)]")),
+        exact(&["Checkout::reopen"])
+    );
+    // The type itself is used where it is made, as before.
+    let users = project.direct(cart);
+    assert_eq!(
+        has(&users, "Checkout::reopen"),
+        Some("Exact".to_string()),
+        "{users:?}"
+    );
+}
+
+#[test]
+fn swift_code_in_properties_subscripts_and_deinitializers_is_read() {
+    let project = Project::index("swift_overloads");
+    for (called, caller) in [
+        ("sum", "Cart::total"),
+        ("describe", "Cart::note"),
+        ("store", "Cart::note"),
+        ("label", "Cart::isOpen"),
+        ("sortRows", "Cart::sorted"),
+        ("lookUp", "Cart::subscript"),
+        ("fallback", "Cart::compare"),
+    ] {
+        let found = project.direct(&format!("Sources::Shop::Helpers::{called}"));
+        assert_eq!(
+            has(&found, caller),
+            Some("Exact".to_string()),
+            "{called}: {found:?}"
+        );
+    }
+    // Inherited through a protocol.
+    assert_eq!(
+        project.direct("Sources::Shop::Basket::Labeled::tag"),
+        exact(&["Priced::show"])
+    );
+    // Inherited from another file.
+    assert_eq!(
+        project.direct("Sources::Shop::Basket::Basket::close"),
+        exact(&["Cart::deinit"])
+    );
+}
+
+#[test]
+fn swift_reading_a_computed_property_makes_a_dependent() {
+    let project = Project::index("swift_overloads");
+    assert_eq!(
+        project.direct("Sources::Shop::Cart::Cart::note"),
+        vec![("Checkout::sheet".to_string(), "Probable".to_string())]
+    );
+}
+
+/// `tokens[0]` parses like a call, and counted as one of any function named `tokens`.
+#[test]
+fn swift_subscript_is_not_a_call() {
+    let project = Project::index("swift_overloads");
+    assert_eq!(project.direct("Sources::Shop::Cart::Cart::tokens"), vec![]);
+}
+
+#[test]
+fn swift_bare_call_goes_to_what_is_in_sight() {
+    let project = Project::index("swift_overloads");
+    // `count` is a parameter in `run`, and `a + count(of:)` is a call of `count`.
+    assert_eq!(
+        project.direct("Sources::Shop::Cart::Cart::count"),
+        exact(&["Cart::compare"])
+    );
+    // `Printer` has a `sum` as well, which takes something else.
+    assert_eq!(
+        project.direct("Sources::Shop::Helpers::sum"),
+        exact(&["Cart::total", "Printer::show"])
+    );
+    assert_eq!(
+        project.direct("Sources::Shop::Checkout::Printer::checked"),
+        vec![]
+    );
+    // A function inside another one is part of it.
+    assert_eq!(
+        project.direct("Sources::Shop::Helpers::tie"),
+        exact(&["Crate::seal"])
+    );
+    assert_eq!(
+        project.direct("Sources::Shop::Basket::Crate::strap"),
+        vec![]
+    );
+    let loading = project.direct("Sources::Shop::Helpers::load");
+    assert_eq!(
+        has(&loading, "Checkout::each"),
+        Some("Exact".to_string()),
+        "{loading:?}"
+    );
+}
+
+#[test]
+fn swift_call_on_self_can_run_an_override() {
+    let project = Project::index("swift_overloads");
+    assert_eq!(
+        project.direct("Sources::Shop::Basket::Basket::weigh"),
+        exact(&["Basket::ship", "Crate::seal"])
+    );
+    assert_eq!(
+        project.direct("Sources::Shop::Basket::Crate::weigh"),
+        vec![("Basket::ship".to_string(), "Probable".to_string())]
+    );
+}
+
+/// All constructors of a class were one symbol, `new` was no call, and what a constructor's
+/// initializer list calls had no caller.
+#[test]
+fn cpp_constructors_are_told_apart_by_how_many_arguments_they_take() {
+    let project = Project::index("cpp_overloads");
+    let block = "include::slice::shop::Block::Block";
+    assert_eq!(
+        project.direct(&format!("{block}[(const Slice&)]")),
+        exact(&["shop::Open"])
+    );
+    assert_eq!(
+        project.direct(&format!("{block}[(const Slice&,int)]")),
+        exact(&["shop::OpenLimited"])
+    );
+    assert_eq!(
+        project.direct("include::slice::shop::Base::Base"),
+        exact(&[
+            "Block::Block[(const Slice&)]",
+            "Block::Block[(const Slice&,int)]"
+        ])
+    );
+    let slice = project.direct("include::slice::shop::Slice::Slice[(const char*,int)]");
+    for caller in ["Slice::Slice", "shop::Local"] {
+        assert_eq!(has(&slice, caller), Some("Exact".to_string()), "{slice:?}");
+    }
+    assert_eq!(
+        project.direct("include::slice::shop::Slice::Slice[()]"),
+        exact(&["shop::BlockTest.Limited"])
+    );
+}
+
+#[test]
+fn cpp_overloads_are_separate_symbols() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("src::block::shop::Block::Read[(int)]"),
+        exact(&["Block::Peek"])
+    );
+    assert_eq!(
+        project.direct("src::block::shop::Block::Read[(int,int)]"),
+        exact(&["Block::Read[(int)]"])
+    );
+    // Called in an initializer list.
+    assert_eq!(
+        project.direct("src::block::shop::measure[(const char*,int)]"),
+        exact(&["Slice::Slice[(const char*,int)]"])
+    );
+    // Called to set a global, and in a test whose title has `::` in it.
+    assert_eq!(
+        project.direct("src::block::shop::measure[(const char*)]"),
+        exact(&["block_test::measures: a:b", "shop::first"])
+    );
+    // A specialization's member isn't the general one's.
+    let noted = project.direct("src::block::shop::note");
+    for caller in [
+        "Base::Base",
+        "Block::Lock",
+        "Writer::write[(int)]",
+        "block_test::typed",
+    ] {
+        assert_eq!(has(&noted, caller), Some("Exact".to_string()), "{noted:?}");
+    }
+    assert_eq!(noted.len(), 4, "{noted:?}");
+}
+
+/// Every `TEST_F(...)` of a file was one function called `TEST_F`, and a Catch2 `TEST_CASE`
+/// wasn't one at all.
+#[test]
+fn cpp_test_blocks_are_tests_of_their_own() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("src::block_test::shop::BlockTest::Fill"),
+        exact(&["shop::BlockTest.Empty", "shop::BlockTest.Limited"])
+    );
+    assert_eq!(
+        project.direct("src::block::shop::Open"),
+        exact(&["block_test::opens a block"])
+    );
+    let report = project.run(&["change", "change signature of shop::OpenLimited"], "");
+    assert_eq!(report["tests"], 1);
+}
+
+#[test]
+fn cpp_function_handed_on_by_address_is_used() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("src::block::shop::DropBlock"),
+        exact(&["shop::OpenLimited"])
+    );
+    // `std::sort` is the standard library's.
+    assert_eq!(project.direct("src::block::shop::sort"), vec![]);
+}
+
+/// A default value stands in the header, and not where the function is defined.
+#[test]
+fn cpp_default_values_in_a_header_count() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("src::report::shop::total"),
+        exact(&["shop::Guarded", "shop::Summary"])
+    );
+}
+
+/// Each `.cc` file can have a `static` function of the same name.
+#[test]
+fn cpp_static_functions_stay_in_their_file() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("src::report::shop::Round"),
+        exact(&["shop::Guarded"])
+    );
+    assert_eq!(
+        project.direct("src::summary::shop::Round"),
+        exact(&["shop::Summary"])
+    );
+}
+
+#[test]
+fn cpp_calls_between_overloads_and_past_other_scopes_are_found() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("src::report::shop::widen"),
+        exact(&["shop::widen[(short,int)]"])
+    );
+    // The parameter of a local class's constructor is called `target` too.
+    assert_eq!(
+        project.direct("src::report::shop::target"),
+        exact(&["shop::Wrapped"])
+    );
+}
+
+/// `@Setting(name: "limit") var limit = 3` calls an initializer, and gives it the 3 as well.
+#[test]
+fn swift_property_wrappers_are_constructed() {
+    let project = Project::index("swift_overloads");
+    let setting = "Sources::Shop::Wrapped::Setting::init";
+    assert_eq!(
+        project.direct(&format!("{setting}[(wrappedValue:name:)]")),
+        exact(&["Wrapped::Panel"])
+    );
+    assert_eq!(
+        project.direct(&format!("{setting}[(name:)]")),
+        exact(&["Wrapped::Plain"])
+    );
+    assert_eq!(
+        project.direct("Sources::Shop::Wrapped::Marked::init"),
+        exact(&["Wrapped::Tagged"])
+    );
+}
+
+/// The closures behind the parentheses are arguments too.
+#[test]
+fn swift_trailing_closures_are_given_to_the_call() {
+    let project = Project::index("swift_overloads");
+    assert_eq!(
+        project.direct("Sources::Shop::Wrapped::Rule::init[(help:_:examples:)]"),
+        exact(&["Rule::quietest", "Wrapped::loud"])
+    );
+    // The parser can't read this parameter's default value.
+    assert_eq!(
+        project.direct("Sources::Shop::Wrapped::located"),
+        exact(&["Wrapped::locate"])
+    );
+}
+
+/// `.standard` leaves out the type it is a member of.
+#[test]
+fn swift_members_without_their_type_are_used() {
+    let project = Project::index("swift_overloads");
+    let probable = |caller: &str| vec![(caller.to_string(), "Probable".to_string())];
+    assert_eq!(
+        project.direct("Sources::Shop::Wrapped::Rule::standard"),
+        probable("Wrapped::applyAll")
+    );
+    // Two of them, with an operator in between.
+    for side in ["left", "right"] {
+        assert_eq!(
+            project.direct(&format!("Sources::Shop::Wrapped::Sides::{side}")),
+            probable("Wrapped::both")
+        );
+    }
+    let made = project.direct("Sources::Shop::Wrapped::Rule::init[(quiet:)]");
+    assert_eq!(
+        has(&made, "Wrapped::applyAll"),
+        Some("Probable".to_string())
+    );
+    // Here the type is written next to it.
+    assert_eq!(
+        project.direct("Sources::Shop::Wrapped::Rule::spare"),
+        exact(&["Wrapped::pick", "Wrapped::pickLater"])
+    );
+}
+
+#[test]
+fn cpp_code_behind_an_include_guard_is_read() {
+    let project = Project::index("cpp_overloads");
+    assert_eq!(
+        project.direct("include::guarded::plain"),
+        exact(&["guarded::guarded"])
+    );
+}

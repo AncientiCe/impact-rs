@@ -73,9 +73,7 @@ impl LanguageAdapter for KotlinAdapter {
                     is_generated: false,
                     is_default_export: false,
                     is_abstract: false,
-                    method: declared
-                        .is_variant
-                        .then_some(MethodShape { signature: None }),
+                    method: declared.is_variant.then_some(MethodShape::default()),
                 })
             })
             .collect()

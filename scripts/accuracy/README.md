@@ -51,22 +51,46 @@ clikt and detekt are the projects the Kotlin changes were made on, with other fu
 
 The two versions index different functions, so their samples differ.
 
-Swift and C++, 200 functions per project (fmt has 184), seed 5150, measured in Docker on 2026-12-23 with the code after 0.13.0:
+Swift, 200 functions per project, seed 60221, measured in Docker on 2026-12-24:
 
-| Project | Callers found | `exact` right | `probable` right | `heuristic` right |
-|---|---|---|---|---|
-| swift-argument-parser | 58% (237/410) | 82% (84/102) | 75% (113/150) | 18% (42/229) |
-| SwiftFormat | 96% (1569/1638) | 53% (401/757) | 33% (326/984) | 87% (844/971) |
-| Vapor | 88% (516/585) | 75% (38/51) | 63% (152/242) | 11% (328/2966) |
-| LevelDB | 83% (387/466) | 96% (214/224) | 87% (71/82) | 26% (103/401) |
-| fmt | 29% (131/450) | 49% (33/68) | 27% (37/135) | 5% (61/1327) |
-| Catch2 | 77% (235/306) | 100% (42/42) | 33% (2/6) | 62% (191/306) |
+| Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|
+| swift-argument-parser | 0.13.0 | 61% (256/419) | 81% (77/95) | 79% (124/156) | 22% (56/259) |
+| | now | 99% (496/502) | 94% (131/140) | 71% (210/296) | 40% (155/387) |
+| SwiftFormat | 0.13.0 | 92% (765/830) | 50% (361/727) | 60% (378/634) | 20% (28/138) |
+| | now | 99% (1930/1940) | 100% (386/386) | 82% (1358/1666) | 39% (186/471) |
+| Vapor | 0.13.0 | 93% (826/884) | 95% (358/376) | 58% (98/169) | 10% (368/3605) |
+| | now | 99% (905/915) | 98% (406/416) | 77% (311/404) | 10% (188/1877) |
 
-Nothing in `impact` has been changed for these projects. For Swift and C++ it goes by names, without following types across files, and:
+C++, 200 functions per project (0.13.0 indexes 184 in fmt), seed 8417, measured in Docker on 2026-12-23:
 
-- Functions of one name in one type or file are one function to it: Swift and C++ overloads, and every GoogleTest `TEST(...)` or Catch2 `TEST_CASE(...)` of a file. Calls in all of those tests but one count as missed, which is 136 of the 195 missed references in LevelDB and 161 of the 205 in Catch2.
-- Swift's `tokens[index]` is read as a call of a function named `tokens`. That is 284 of the 356 wrong `exact` results in SwiftFormat.
-- Swift initializers and computed properties, and C++ `new` expressions and constructors' initializer lists, aren't read as calls or callers.
+| Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|
+| LevelDB | 0.13.0 | 82% (422/514) | 97% (237/244) | 90% (94/105) | 26% (92/357) |
+| | now | 100% (716/716) | 100% (447/448) | 84% (152/182) | 25% (179/705) |
+| fmt | 0.13.0 | 32% (120/379) | 49% (33/68) | 27% (37/135) | 5% (61/1327) |
+| | now | 95% (302/318) | 83% (191/229) | 23% (136/590) | 5% (168/3119) |
+| Catch2 | 0.13.0 | 81% (314/390) | 100% (58/58) | 67% (2/3) | 57% (262/458) |
+| | now | 99% (305/309) | 96% (23/24) | 80% (239/299) | 19% (106/549) |
+
+0.13.0 doesn't index Swift initializers or computed properties. `--of` samples those instead of functions:
+
+| Project | Sampled | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|
+| swift-argument-parser | 200 initializers | 95% (924/974) | 97% (456/468) | 28% (467/1654) | 22% (5/23) |
+| SwiftFormat | all 68 initializers | 100% (3335/3341) | 100% (3151/3151) | 14% (184/1302) | none |
+| Vapor | 200 initializers | 96% (794/830) | 97% (555/570) | 75% (166/222) | 26% (89/338) |
+| swift-argument-parser | 200 properties | 97% (565/580) | 99% (201/203) | 86% (150/174) | 20% (214/1087) |
+| SwiftFormat | 200 properties | 78% (2819/3613) | 99% (104/105) | 99% (2108/2121) | 20% (607/2988) |
+| Vapor | 200 properties | 99% (747/751) | 96% (73/76) | 60% (93/155) | 17% (582/3397) |
+
+The Swift and C++ changes were made on these same six projects, with other functions, so there is no project here that was only measured afterwards. swift-argument-parser and SwiftFormat have so few initializers that every sample has the same ones.
+
+What `impact` still gets wrong there:
+
+- It doesn't follow the type of what a Swift or C++ method is called on. `cart.add(row)` goes to every `add` that takes such arguments, as `probable` or `heuristic`.
+- Swift or C++ code that the parser can't read can lose the type around it. Nearly all of SwiftFormat's missed properties are uses of one rule, `indent`, whose file is like that.
+- In a template, `clangd` often can't say which function a call goes to, and lists none. Many of the wrong `exact` results in fmt are such calls.
 
 ## Running it
 
@@ -98,7 +122,7 @@ docker run --rm -v "$PWD:/repo:ro" -v impact-accuracy:/work -e CARGO_TARGET_DIR=
 
 `swift.Dockerfile` does it for `argument-parser swiftformat vapor`, and `cpp.Dockerfile` for `leveldb fmt catch2`. The script builds the Swift projects with their tests before measuring, and configures the C++ ones with CMake.
 
-Each other project takes up to about a minute. `--show` prints missed callers and wrong `exact` results. `--seed` picks other functions. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
+Each other project takes up to about a minute. `--show` prints missed callers and wrong `exact` results. `--seed` picks other functions. `--of initializers` and `--of properties` sample those of the Swift projects. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
 
 ## What counts
 
@@ -111,10 +135,10 @@ Each other project takes up to about a minute. `--show` prints missed callers an
 - For Go, methods that implement an interface's method, and those of an interface something implements, are left out (between 6 and 127 per project here), because `gopls` answers for all of them at once.
 - For Kotlin, methods that override or are overridden are left out (between 119 and 125 per project here), because the Kotlin server counts a call of an override as a call of the overridden method.
 - Callers of Kotlin code in Java files are left out, because `impact` doesn't read Java.
-- For Swift and C++, methods that override, are overridden or implement a protocol's method are left out (between 3 and 91 per project here), for the same reason.
-- For Swift and C++, a reference counts only where the function's name is written. The servers also list C++ conversions and macros, and Swift result builders: up to 3,830 references per project, most of them Catch2's `REQUIRE` and `CHECK`. `impact` finds none of those.
-- For C++, a listed caller is left out if the server can't tell what its call goes to, as in a template where that depends on a type. That is 399 callers in fmt and up to 2 elsewhere. Macros that `impact` took for functions are left out too (36 in fmt, 2 in Catch2).
-- Swift files outside the package and C++ files outside the build are left out, such as SwiftFormat's `Snapshots/` and four of LevelDB's tests.
+- For Swift and C++, members that override, are overridden or implement a protocol's member are left out (between 0 and 81 per project here), for the same reason.
+- For Swift and C++, missing a reference doesn't count where the function's name isn't written. The servers also list C++ conversions, macros and variables like `Slice text("abc")`, and Swift result builders: up to 3,576 references per project, most of them Catch2's `REQUIRE` and `CHECK`. `impact` finds some of those, which counts as right.
+- For C++, references and listed callers are left out if the server can't tell what they go to, as in a template where that depends on a type. That is 1,677 in fmt and between 15 and 193 elsewhere. Macros that `impact` took for functions are left out too (12 in fmt, 8 in Catch2).
+- Swift files outside the package and C++ files outside the build are left out, such as SwiftFormat's `Snapshots/` and four of LevelDB's tests. So is Vapor's OpenAPI module, which its default build leaves empty.
 - Callers in chi's `_examples/` are not checked, because `gopls` doesn't load it. Functions only built with a tag that isn't set are left out.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.
 

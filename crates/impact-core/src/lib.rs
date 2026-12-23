@@ -11,6 +11,7 @@ mod library;
 pub mod linker;
 pub mod scope;
 pub mod typed;
+pub mod visible;
 pub mod workspace;
 
 pub use adapter::{
@@ -27,7 +28,8 @@ pub use engine::{
     IndirectFileGroup, SummaryCounts, SummaryReport, DEFAULT_SUMMARY_GROUP_LIMIT,
 };
 pub use graph::{
-    Confidence, ContractKind, Edge, EdgeKind, MethodShape, Node, NodeId, NodeKind, SymbolGraph,
+    Confidence, ContractKind, Edge, EdgeKind, MethodShape, Node, NodeId, NodeKind, ParameterShape,
+    SymbolGraph,
 };
 pub use indexer::{IndexStats, Indexer};
 pub use linker::{link, Resolver};

@@ -6,6 +6,7 @@ use crate::adapter::{
 use crate::directories::{Directories, Resolved};
 use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
 use crate::typed::Typed;
+use crate::visible::Visible;
 
 /// Resolves a name (however precisely an adapter or a user could state it) against a
 /// graph's `Function`, `Field` (used for enum variants — see `impact-lang-rust`), and
@@ -491,8 +492,8 @@ impl<'g> Resolver<'g> {
                 }
             }
             RefTarget::Unscoped => self.resolve(&r.to_name),
-            // `Typed` has these.
-            RefTarget::Expression(_) | RefTarget::Declarations(_) => None,
+            // `Typed` has the first two, `Visible` the last.
+            RefTarget::Expression(_) | RefTarget::Declarations(_) | RefTarget::Visible(_) => None,
         }
     }
 
@@ -1064,10 +1065,15 @@ impl<'g> Resolver<'g> {
 /// A function's path without the `[..]` an adapter ends it with when other functions have
 /// the same one: `Body::from` for `Body::from[From<String>]`. Only for a symbol with a
 /// `SymbolDecl::method`: brackets elsewhere (`it('takes string[]')`) are part of the name.
-fn without_variant(path: &str) -> &str {
+pub(crate) fn without_variant(path: &str) -> &str {
     let name = path.rfind("::").map_or(0, |at| at + 2);
-    match path[name..].find('[') {
-        Some(at) if at > 0 && path.ends_with(']') => &path[..name + at],
+    // C++'s `operator[]` has brackets in its name.
+    let own = match path[name..].starts_with("operator[]") {
+        true => "operator[]".len(),
+        false => 0,
+    };
+    match path[name + own..].find('[') {
+        Some(at) if own + at > 0 && path.ends_with(']') => &path[..name + own + at],
         _ => path,
     }
 }
@@ -1280,6 +1286,7 @@ pub fn link(
     let resolver = Resolver::build(graph);
     let directories = Directories::new(graph, packages, refs);
     let typed = Typed::new(graph, refs);
+    let visible = Visible::new(graph, refs);
     let packages = Packages::new(packages);
     let evidence = Evidence {
         reexports: std::rc::Rc::new(Reexports::from_refs(refs, |barrel, r| {
@@ -1309,9 +1316,14 @@ pub fn link(
         }
         let from_ids = resolver.enclosing_symbol(&r.from_qualified_path);
         for from_id in &from_ids {
-            if Typed::handles(r) {
+            let found = if Typed::handles(r) {
                 let file = graph.node(from_id).map_or("", |n| n.file.as_str());
-                let found = typed.resolve(r, file);
+                Some(typed.resolve(r, file))
+            } else {
+                let language = owners.get(from_id).map_or("", |(language, _)| language);
+                visible.resolve(r, language)
+            };
+            if let Some(found) = found {
                 edges.extend(found.into_iter().map(|(to, confidence)| Edge {
                     from: from_id.clone(),
                     to,

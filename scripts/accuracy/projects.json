@@ -84,7 +84,8 @@
   "vapor": {
     "url": "https://github.com/vapor/vapor",
     "commit": "7bb6ad2c83fd7e9b2f68306c2255dd0e5e14f7f0",
-    "server": "sourcekit-lsp"
+    "server": "sourcekit-lsp",
+    "not_loaded": ["Sources/VaporOpenAPI/", "Tests/VaporOpenAPITests/"]
   },
   "leveldb": {
     "url": "https://github.com/google/leveldb",

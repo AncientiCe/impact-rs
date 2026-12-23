@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::graph::{ContractKind, EdgeKind, MethodShape, NodeKind};
 use crate::typed::{ExpressionId, FileDeclarations};
+use crate::visible::Use;
 
 /// A parsed source file: the tree-sitter tree plus what produced it. `impact-core`
 /// depends on the generic `tree-sitter` crate (parsing infrastructure, language-agnostic)
@@ -85,7 +86,8 @@ pub struct SymbolDecl {
     /// (`is_abstract`) and concrete methods alike. Rust fills it in for every function of
     /// an `impl`, whose path may then end in `[..]` telling it from others of the same path
     /// (`Body::from[From<String>]`), and gives a `signature` to those of a generic trait: the
-    /// type of the one parameter that tells them apart. `None` everywhere else.
+    /// type of the one parameter that tells them apart. Swift and C++ fill it in for every
+    /// function and property, with its type and what it takes. `None` everywhere else.
     pub method: Option<MethodShape>,
 }
 
@@ -139,11 +141,12 @@ pub enum RefTarget {
     /// Everything a file declares. Not a use of anything: its reference is an
     /// `EdgeKind::HasType` one, and there is one for each file.
     Declarations(Box<FileDeclarations>),
-    /// The language has no file-level import that could narrow this name in the first
-    /// place — Swift's whole-module namespace, where every top-level symbol is visible
-    /// everywhere without ceremony. Structural resolution is then the best evidence
-    /// available rather than a guess, so `Exact` stays on the table.
+    /// Nothing in the file could narrow this name in the first place, so structural resolution
+    /// is the best evidence available rather than a guess, and `Exact` stays on the table.
     Unscoped,
+    /// A use in a language without imports of single names, where a type's members can be
+    /// declared in any file (see `visible`). The reference's `to_name` is a bare name.
+    Visible(Use),
 }
 
 /// A reference found in one file, before the linker resolves it into a graph `Edge`.

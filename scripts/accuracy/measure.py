@@ -82,7 +82,6 @@ class LanguageServer:
             sys.exit(f"{SERVERS[name][0]} is not on PATH. See README.md.")
         self.root = root
         self.next_id = 0
-        self.unwritten = 0
         self.opened = set()
         self.process = subprocess.Popen(
             [command, *SERVERS[name][1:], *BUILD_FLAGS.get(name, lambda _: [])(build)],
@@ -236,29 +235,29 @@ class LanguageServer:
         found = self.ask("textDocument/symbolInfo", file, line, column) or []
         return {symbol["id"] for symbol in found if "@macro@" not in symbol.get("usr", "")}
 
-    def references(self, file, line, column, project, name=None):
+    def references(self, file, line, column, project, names=()):
         """Every (file, 1-based line) in the project that refers to what is at a position.
 
-        With a `name`, only those where it is written. A C++ conversion or macro, or a Swift
-        result builder, also calls functions that the code there doesn't name.
+        With `names`, those where none is written come apart, second. A C++ conversion or
+        macro, or a Swift result builder, also calls functions that the code there doesn't name.
         """
         found = self.ask(
             "textDocument/references", file, line, column, context={"includeDeclaration": False}
         )
-        references = []
+        references, unwritten = [], []
         for reference in found or []:
             path = path_of(reference["uri"])
             if path.is_relative_to(self.root):
                 start = reference["range"]["start"]
                 file = path.relative_to(self.root).as_posix()
-                if name:
+                if names:
                     text = project.lines(file)[start["line"]].encode("utf-16-le")
                     text = text[2 * start["character"] :].decode("utf-16-le", errors="replace")
-                    if not re.match(rf"[`~]?{re.escape(name)}(?!\w)", text):
-                        self.unwritten += 1
+                    if not re.match(rf"[`~]?({'|'.join(map(re.escape, names))})(?!\w)", text):
+                        unwritten.append((file, start["line"] + 1))
                         continue
                 references.append((file, start["line"] + 1))
-        return references
+        return references, unwritten
 
     def close(self):
         # On Windows npm's commands are wrappers, which die without their server.
@@ -283,6 +282,7 @@ class Project:
             "SELECT id, qualified_path, file, line, end_line, kind, is_test FROM nodes"
         )
         self.functions = []
+        self.properties = []
         for *fields, is_test in rows:
             symbol = Symbol(*fields)
             if not symbol.file:
@@ -292,6 +292,8 @@ class Project:
             self.by_file[symbol.file].append(symbol)
             if symbol.kind == '"Function"' and not is_test:
                 self.functions.append(symbol)
+            if symbol.kind == '"Field"':
+                self.properties.append(symbol)
         self.callers = collections.defaultdict(dict)
         # Import edges say a file loads another, not that anything in it is used. A method
         # implementing an interface's doesn't call it either.
@@ -336,7 +338,9 @@ class Project:
             line = lines[number]
             if symbol.file.endswith(".swift"):
                 # Attributes may stand in front: `@discardableResult func add(`.
-                if match := re.search(rf"\bfunc\s+(?={re.escape(name)}\b)", line):
+                keyword = r"(var|let)\s+" if symbol.kind == '"Field"' else r"func\s+"
+                keyword = "" if name == "init" else keyword
+                if match := re.search(rf"\b{keyword}(?={re.escape(name)}\b)", line):
                     return number, len(line[: match.end()].encode("utf-16-le")) // 2
                 continue
             if line.lstrip().startswith(("//", "#", "@", "*", "/*")):
@@ -391,7 +395,7 @@ class Project:
         line, column = position
         written = self.lines(function.file)[function.line - 1 : line + 1]
         written[-1] = written[-1][:column]
-        return bool(re.search(r"\boverride\b[\w\s]*\bfunc?\b", "\n".join(written)))
+        return bool(re.search(r"\boverride\b[\w\s]*(\bfunc?\b|\bvar\b|$)", "\n".join(written)))
 
     def is_declaration(self, name, file, line):
         """Whether a line declares a function of this name, such as an override.
@@ -425,7 +429,7 @@ class Project:
         return bool(opens_body or is_signature)
 
     def requirements(self):
-        """Where the project's Swift protocols name a method: (file, 0-based line, column)."""
+        """Where the project's Swift protocols name a member: (file, 0-based line, column)."""
         for file in sorted(self.by_file):
             if not file.endswith(".swift"):
                 continue
@@ -435,7 +439,9 @@ class Project:
                     closing = match[1] + "}"
                 elif closing and line.rstrip() == closing:
                     closing = None
-                elif closing and (match := re.search(r"\bfunc\s+(?=[A-Za-z_])", line)):
+                elif closing and (match := re.search(
+                    r"\b((func|var)\s+(?=[A-Za-z_])|(?=init\b))", line
+                )):
                     yield file, number, len(line[: match.end()].encode("utf-16-le")) // 2
 
     def mentions(self, symbol, name):
@@ -464,6 +470,7 @@ class Score:
         self.unanswered = 0
         self.macros = 0
         self.undecided = 0
+        self.unwritten = 0
         self.not_read = set()
         self.callers = 0
         self.found = 0
@@ -472,7 +479,7 @@ class Score:
         self.misses = []
         self.wrong = []
 
-    def add(self, project, function, references, not_loaded, server=None, identity=None):
+    def add(self, project, function, references, unwritten, not_loaded, server=None, identity=None):
         name = name_of(function.path)
         listed = project.callers[function.id]
         uses = []
@@ -480,9 +487,9 @@ class Score:
             if file.endswith(NOT_READ):
                 self.not_read.add((function.id, file, line))
                 continue
-            # `*` continues a block comment, but starts an assignment in Go: `*list = more()`.
-            marks = "//" if file.endswith(".go") else ("//", "*", "/*")
-            comment = project.lines(file)[line - 1].lstrip().startswith(marks)
+            # `* ` continues a block comment, but `*list = more()` is an assignment.
+            text = project.lines(file)[line - 1].strip()
+            comment = text == "*" or text.startswith(("//", "/*", "*/", "* "))
             if (
                 not comment
                 and not project.is_import(file, line)
@@ -490,11 +497,22 @@ class Score:
             ):
                 uses.append((file, line))
 
+        def decided(file, line):
+            """Whether clangd knows which overload is meant, which in a template it may not."""
+            text = project.lines(file)[line - 1]
+            matches = re.finditer(rf"\b{re.escape(name)}\b", text)
+            places = [len(text[: m.start()].encode("utf-16-le")) // 2 for m in matches]
+            found = [server.identities(file, line - 1, column) for column in places]
+            return any(len(identities) == 1 for identities in found)
+
         real = {}
         for file, line in uses:
             around = project.around(file, line)
             if any(symbol.id == function.id for symbol in around):
                 continue  # It calls itself.
+            if server and not decided(file, line):
+                self.undecided += 1
+                continue
             caller = around[0].id if around else file
             hit = any(symbol.id in listed for symbol in around)
             real[caller] = real.get(caller, False) or hit
@@ -504,6 +522,8 @@ class Score:
         self.callers += len(real)
         self.found += sum(real.values())
 
+        # Not finding these is no mistake, and neither is finding them.
+        self.unwritten += len(unwritten)
         for caller, tier in listed.items():
             symbol = project.symbols[caller]
             if symbol.file.startswith(tuple(not_loaded)):
@@ -511,7 +531,7 @@ class Score:
             is_real = any(
                 file == symbol.file
                 and (symbol.kind == '"Module"' or symbol.line <= line <= symbol.end_line)
-                for file, line in uses
+                for file, line in [*uses, *unwritten]
             )
             if not is_real and server and symbol.kind != '"Module"':
                 # clangd lists no reference where a call in a template depends on its types.
@@ -611,7 +631,10 @@ def measure(name, settings, args):
         sources = {file for file in project.by_file if file.endswith(".swift")}
         not_loaded = [*not_loaded, *sorted(sources - in_package(root, build))]
 
-    candidates = sorted(project.functions, key=lambda s: (s.file, s.line, s.path))
+    sampled = project.properties if args.of == "properties" else project.functions
+    if args.of == "initializers":
+        sampled = [function for function in sampled if name_of(function.path) == "init"]
+    candidates = sorted(sampled, key=lambda s: (s.file, s.line, s.path))
     random.Random(args.seed).shuffle(candidates)
     server = LanguageServer(settings["server"], root, args.work, build)
     limit = threading.Timer(args.timeout, server.close)
@@ -638,6 +661,7 @@ def measure(name, settings, args):
                 or short == "__init__"
                 or not re.fullmatch(r"[A-Za-z_]\w*", short)
                 or project.is_in_macro(function)
+                or (short == "init" and args.of != "initializers")
                 or (names_only and function.file.startswith(tuple(not_loaded)))
                 or (settings["server"] == "gopls" and not function.file.endswith(".go"))
                 or (settings["server"] == "kotlin-lsp" and not function.file.endswith(".kt"))
@@ -669,6 +693,8 @@ def measure(name, settings, args):
             ):
                 score.families += 1
                 continue
+            # `Cart(rows: 1)` calls an initializer without saying so.
+            names = [short, name_of(function.path.rpartition("::")[0])] if short == "init" else [short]
             try:
                 declaration = project.lines(function.file)[function.line - 1]
                 is_method = not re.match(r"func\s+\w", declaration)
@@ -676,8 +702,8 @@ def measure(name, settings, args):
                     if server.is_interchangeable(function.file, *position):
                         score.families += 1
                         continue
-                references = server.references(
-                    function.file, *position, project, short if names_only else None
+                references, unwritten = server.references(
+                    function.file, *position, project, names if names_only else ()
                 )
             except RuntimeError as error:
                 if settings["server"] != "gopls" or "no package metadata" not in str(error):
@@ -693,7 +719,7 @@ def measure(name, settings, args):
                 score.families += 1
                 continue
             deciding = server if identity else None
-            score.add(project, function, references, not_loaded, deciding, identity)
+            score.add(project, function, references, unwritten, not_loaded, deciding, identity)
     finally:
         limit.cancel()
         server.close()
@@ -707,8 +733,8 @@ def measure(name, settings, args):
         print(f"{name}: skipped {score.families} overriding or implementing methods", file=sys.stderr)
     if score.not_read:
         print(f"{name}: skipped {len(score.not_read)} references in files impact doesn't read", file=sys.stderr)
-    if server.unwritten:
-        print(f"{name}: skipped {server.unwritten} references that don't name it", file=sys.stderr)
+    if score.unwritten:
+        print(f"{name}: skipped {score.unwritten} references that don't name it", file=sys.stderr)
     if score.macros:
         print(f"{name}: skipped {score.macros} macros indexed as functions", file=sys.stderr)
     if score.undecided:
@@ -727,11 +753,19 @@ def main():
     parser.add_argument("--work", type=pathlib.Path, required=True, help="where to clone and index")
     parser.add_argument("--impact", default="impact", help="the impact binary to measure")
     parser.add_argument("--sample", type=int, default=200, help="functions per project")
+    parser.add_argument(
+        "--of",
+        choices=("functions", "initializers", "properties"),
+        default="functions",
+        help="what to sample; the last two are for Swift, and only properties that run code count",
+    )
     parser.add_argument("--seed", type=int, default=2026, help="picks which functions")
     parser.add_argument("--show", type=int, default=0, help="print this many errors of each kind")
     parser.add_argument("--timeout", type=int, default=900, help="seconds per language server")
     args = parser.parse_args()
     args.work = args.work.resolve()
+    if args.of != "functions":
+        projects = {n: p for n, p in projects.items() if p["server"] == "sourcekit-lsp"}
     if unknown := set(args.projects) - set(projects):
         parser.error(f"unknown project: {', '.join(sorted(unknown))}")
 

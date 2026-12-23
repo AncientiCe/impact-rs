@@ -109,16 +109,13 @@ fn kotlin_dependents_come_from_imports() {
     );
 }
 
-/// Swift is the exception, deliberately. It has no import that narrows a name — every
-/// top-level symbol in a module is visible everywhere in it — so a bare `prune(x)` in
-/// `Consumer.swift` really might be `Util.swift`'s, and structural resolution stays the
-/// best evidence available rather than a guess. With two `prune`s in this fixture that
-/// evidence is genuinely ambiguous, so `heuristic` is the honest answer, not a
-/// regression.
+/// Swift has no import that narrows a name: every top-level symbol in a module is visible
+/// everywhere in it. So the bare `prune(x)` in `Consumer.swift`, outside every type, can only
+/// be `Util.swift`'s. `Printer` has a `prune` as well, but a method needs something in front
+/// of it there.
 ///
-/// What must not survive is `self.prune(...)` in `Printer`: `self` names the enclosing
-/// type, whose own `prune` is right there, so `Printer.run` is not a dependent of
-/// `Util.swift` at all.
+/// `self.prune(...)` in `Printer` names the enclosing type, whose own `prune` is right there,
+/// so `Printer.run` is not a dependent of `Util.swift` at all.
 #[test]
 fn swift_keeps_module_wide_resolution_but_not_self_calls() {
     let project = fixture("swift_imports");
@@ -129,7 +126,7 @@ fn swift_keeps_module_wide_resolution_but_not_self_calls() {
         direct(&project, cache_dir.path(), "Sources/A/Util.swift"),
         vec![(
             "Sources::B::Consumer::consume".to_string(),
-            "Heuristic".to_string()
+            "Exact".to_string()
         )]
     );
 }
