@@ -294,7 +294,7 @@ It downloads an `impact` release, checks its checksum, and runs everything on th
 
 A chain of calls is only as strong as its weakest step. To see only `exact` matches, use `--min-confidence exact` (or `min_confidence: "exact"` over MCP). To see the chain behind a doubtful INDIRECT entry without reading code, use `--explain`.
 
-How often each tier is right, measured against language servers on fourteen open-source projects, is in [scripts/accuracy](scripts/accuracy/README.md).
+How often each tier is right, measured against language servers on twenty open-source projects, is in [scripts/accuracy](scripts/accuracy/README.md).
 
 ### What it can't see
 

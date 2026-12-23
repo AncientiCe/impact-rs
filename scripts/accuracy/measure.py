@@ -28,6 +28,8 @@ SERVERS = {
     "rust-analyzer": ["rust-analyzer"],
     "gopls": ["gopls"],
     "kotlin-lsp": ["kotlin-lsp", "--stdio"],
+    "clangd": ["clangd", "--background-index", "--limit-references=0", "--limit-results=0"],
+    "sourcekit-lsp": ["sourcekit-lsp"],
 }
 LANGUAGES = {
     ".py": "python",
@@ -39,9 +41,21 @@ LANGUAGES = {
     ".js": "javascript",
     ".mjs": "javascript",
     ".jsx": "javascriptreact",
+    ".swift": "swift",
+    **dict.fromkeys((".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx", ".c++"), "cpp"),
 }
+HEADERS = (".h", ".hpp", ".hh", ".hxx")
+CPP = tuple(suffix for suffix, language in LANGUAGES.items() if language == "cpp")
+# Files a language server knows and `impact` doesn't read.
+NOT_READ = (".java", ".c")
 # Functions are sampled from shipped code. Their callers may be anywhere, tests included.
-NOT_SHIPPED = re.compile(r"test|spec|bench|example|fixture|__")
+NOT_SHIPPED = re.compile(r"test|spec|bench|example|fixture|__|(Test|Example|Benchmark)s/")
+
+# Where the servers that need a project built, or its build configured, find that.
+BUILD_FLAGS = {
+    "clangd": lambda build: [f"--compile-commands-dir={build}"],
+    "sourcekit-lsp": lambda build: ["--scratch-path", str(build)],
+}
 
 Symbol = collections.namedtuple("Symbol", "id path file line end_line kind")
 
@@ -62,15 +76,16 @@ def path_of(uri):
 class LanguageServer:
     """A language server spoken to over stdio, one request at a time."""
 
-    def __init__(self, name, root, work):
+    def __init__(self, name, root, work, build):
         command = shutil.which(SERVERS[name][0])
         if command is None:
             sys.exit(f"{SERVERS[name][0]} is not on PATH. See README.md.")
         self.root = root
         self.next_id = 0
+        self.unwritten = 0
         self.opened = set()
         self.process = subprocess.Popen(
-            [command, *SERVERS[name][1:]],
+            [command, *SERVERS[name][1:], *BUILD_FLAGS.get(name, lambda _: [])(build)],
             cwd=root,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -87,7 +102,10 @@ class LanguageServer:
                 "checkOnSave": False,
                 "cargo": {"features": "all", "targetDir": str(work / "rust-analyzer")},
             }
+        if name == "sourcekit-lsp":
+            options = {"backgroundIndexing": False}  # `prepare` has built the index.
         self.quiescent = False
+        self.indexed = False
         self.imported = False
         self.busy = set()
         self.request(
@@ -98,7 +116,7 @@ class LanguageServer:
                 "workspaceFolders": [{"uri": root.as_uri(), "name": root.name}],
                 "capabilities": {
                     "workspace": {"configuration": True, "workspaceFolders": True},
-                    "window": {"workDoneProgress": name == "kotlin-lsp"},
+                    "window": {"workDoneProgress": name in ("kotlin-lsp", "clangd")},
                     "experimental": {"serverStatusNotification": True},
                 },
                 "initializationOptions": options,
@@ -109,6 +127,13 @@ class LanguageServer:
             self.handle(self.receive())
         while name == "kotlin-lsp" and (self.busy or not self.imported):
             self.handle(self.receive())
+        if name == "clangd":
+            # It starts to index the build when a file of it is opened.
+            self.open(min(compiled(root, build)))
+            while not self.indexed:
+                self.handle(self.receive())
+        if name == "sourcekit-lsp":
+            self.request("workspace/synchronize", {"index": True})
 
     def send(self, message):
         body = json.dumps({"jsonrpc": "2.0", **message}).encode()
@@ -144,6 +169,7 @@ class LanguageServer:
                 self.busy.add(token)
             elif value["kind"] == "end":
                 self.busy.discard(token)
+                self.indexed = self.indexed or token == "backgroundIndexProgress"
         if message.get("method") == "intellij/workspaceImportState":
             state = message["params"]
             if any(folder["status"] == "FAILED" for folder in state["folders"]):
@@ -189,8 +215,33 @@ class LanguageServer:
         """Whether a method implements an interface's, or is one that others implement."""
         return bool(self.ask("textDocument/implementation", file, line, column))
 
-    def references(self, file, line, column):
-        """Every (file, 1-based line) in the project that refers to what is at a position."""
+    def is_virtual(self, file, line, column):
+        """Whether a C++ method overrides another or can be overridden.
+
+        Only its declaration says so, which may be in a header.
+        """
+        for place in self.ask("textDocument/declaration", file, line, column) or []:
+            path, start = path_of(place["uri"]), place["range"]["start"]
+            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+            before = lines[start["line"]][: start["character"]]
+            after = "\n".join(lines[start["line"] : start["line"] + 15])[start["character"] :]
+            if re.search(r"\bvirtual\b", before):
+                return True
+            if re.search(r"\b(override|final)\b", re.split(r"[;{]", after)[0]):
+                return True
+        return False
+
+    def identities(self, file, line, column):
+        """What clangd takes a name for: several things where it can't decide, or none."""
+        found = self.ask("textDocument/symbolInfo", file, line, column) or []
+        return {symbol["id"] for symbol in found if "@macro@" not in symbol.get("usr", "")}
+
+    def references(self, file, line, column, project, name=None):
+        """Every (file, 1-based line) in the project that refers to what is at a position.
+
+        With a `name`, only those where it is written. A C++ conversion or macro, or a Swift
+        result builder, also calls functions that the code there doesn't name.
+        """
         found = self.ask(
             "textDocument/references", file, line, column, context={"includeDeclaration": False}
         )
@@ -198,8 +249,15 @@ class LanguageServer:
         for reference in found or []:
             path = path_of(reference["uri"])
             if path.is_relative_to(self.root):
-                line = reference["range"]["start"]["line"] + 1
-                references.append((path.relative_to(self.root).as_posix(), line))
+                start = reference["range"]["start"]
+                file = path.relative_to(self.root).as_posix()
+                if name:
+                    text = project.lines(file)[start["line"]].encode("utf-16-le")
+                    text = text[2 * start["character"] :].decode("utf-16-le", errors="replace")
+                    if not re.match(rf"[`~]?{re.escape(name)}(?!\w)", text):
+                        self.unwritten += 1
+                        continue
+                references.append((file, start["line"] + 1))
         return references
 
     def close(self):
@@ -276,10 +334,16 @@ class Project:
                 first += 1
         for number in range(first, min(first + 15, symbol.end_line, len(lines))):
             line = lines[number]
+            if symbol.file.endswith(".swift"):
+                # Attributes may stand in front: `@discardableResult func add(`.
+                if match := re.search(rf"\bfunc\s+(?={re.escape(name)}\b)", line):
+                    return number, len(line[: match.end()].encode("utf-16-le")) // 2
+                continue
             if line.lstrip().startswith(("//", "#", "@", "*", "/*")):
                 continue
             # Kotlin may name a type or a parameter in front: `fun Config.config(`.
-            call = r"\s*\(" if symbol.file.endswith(".kt") else ""
+            # A C++ constructor follows its class: `Slice::Slice(`.
+            call = r"\s*\(" if symbol.file.endswith((".kt", *CPP)) else ""
             if match := re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$]){call}", line):
                 return number, len(line[: match.start()].encode("utf-16-le")) // 2
         return None
@@ -305,6 +369,10 @@ class Project:
         lines = self.lines(file)
         if file.endswith((".kt", ".kts")):
             return lines[line - 1].lstrip().startswith("import ")
+        if file.endswith(".swift"):
+            return bool(re.match(r"\s*(@\w+\s+)*import\s", lines[line - 1]))
+        if file.endswith(CPP):
+            return bool(re.match(r"\s*(#\s*include\b|using\s[^=]*;)", lines[line - 1]))
         for number in range(line - 1, max(-1, line - 60), -1):
             text = lines[number].strip()
             if re.match(
@@ -319,11 +387,11 @@ class Project:
         return False
 
     def is_override(self, function, position):
-        """Whether a Kotlin function, whose name is at `position`, overrides another."""
+        """Whether a Kotlin or Swift function, whose name is at `position`, overrides another."""
         line, column = position
         written = self.lines(function.file)[function.line - 1 : line + 1]
         written[-1] = written[-1][:column]
-        return bool(re.search(r"\boverride\b[\w\s]*\bfun\b", "\n".join(written)))
+        return bool(re.search(r"\boverride\b[\w\s]*\bfunc?\b", "\n".join(written)))
 
     def is_declaration(self, name, file, line):
         """Whether a line declares a function of this name, such as an override.
@@ -335,6 +403,8 @@ class Project:
                 symbol.line == line and name_of(symbol.path) == name
                 for symbol in self.by_file.get(file, [])
             )
+        if file.endswith((".swift", *CPP)):
+            return False  # These servers leave declarations out when asked to.
         text = self.lines(file)[line - 1]
         name = re.escape(name)
         if file.endswith((".kt", ".kts")):
@@ -354,6 +424,27 @@ class Project:
         is_signature = re.search(r"\)\s*:\s*[^()]+;$", text)
         return bool(opens_body or is_signature)
 
+    def requirements(self):
+        """Where the project's Swift protocols name a method: (file, 0-based line, column)."""
+        for file in sorted(self.by_file):
+            if not file.endswith(".swift"):
+                continue
+            closing = None
+            for number, line in enumerate(self.lines(file)):
+                if match := re.match(r"(\s*)([\w@()]+\s+)*protocol\s+\w+.*\{\s*$", line):
+                    closing = match[1] + "}"
+                elif closing and line.rstrip() == closing:
+                    closing = None
+                elif closing and (match := re.search(r"\bfunc\s+(?=[A-Za-z_])", line)):
+                    yield file, number, len(line[: match.end()].encode("utf-16-le")) // 2
+
+    def mentions(self, symbol, name):
+        """Where a symbol's own lines contain a name: (0-based line, UTF-16 column)."""
+        for number in range(symbol.line - 1, min(symbol.end_line, len(self.lines(symbol.file)))):
+            line = self.lines(symbol.file)[number]
+            for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", line.split("//")[0]):
+                yield number, len(line[: match.start()].encode("utf-16-le")) // 2
+
     def around(self, file, line):
         """The symbols a line stands in, innermost first, or else the file itself."""
         module = []
@@ -371,7 +462,9 @@ class Score:
         self.functions = 0
         self.families = 0
         self.unanswered = 0
-        self.in_java = set()
+        self.macros = 0
+        self.undecided = 0
+        self.not_read = set()
         self.callers = 0
         self.found = 0
         self.right = collections.Counter()
@@ -379,13 +472,13 @@ class Score:
         self.misses = []
         self.wrong = []
 
-    def add(self, project, function, references, not_loaded):
+    def add(self, project, function, references, not_loaded, server=None, identity=None):
         name = name_of(function.path)
         listed = project.callers[function.id]
         uses = []
         for file, line in references:
-            if file.endswith(".java"):
-                self.in_java.add((function.id, file, line))  # `impact` doesn't read Java.
+            if file.endswith(NOT_READ):
+                self.not_read.add((function.id, file, line))
                 continue
             # `*` continues a block comment, but starts an assignment in Go: `*list = more()`.
             marks = "//" if file.endswith(".go") else ("//", "*", "/*")
@@ -420,6 +513,15 @@ class Score:
                 and (symbol.kind == '"Module"' or symbol.line <= line <= symbol.end_line)
                 for file, line in uses
             )
+            if not is_real and server and symbol.kind != '"Module"':
+                # clangd lists no reference where a call in a template depends on its types.
+                seen = [
+                    server.identities(symbol.file, *place)
+                    for place in project.mentions(symbol, name)
+                ]
+                if any(found != identity and len(found) != 1 for found in seen):
+                    self.undecided += 1
+                    continue
             self.listed[tier] += 1
             self.right[tier] += is_real
             if not is_real and tier == "Exact":
@@ -443,10 +545,55 @@ def checkout(root, url, commit):
         subprocess.run(["git", *command], cwd=root, check=True)
 
 
+def compiled(root, build):
+    """The project's C++ files that its build compiles."""
+    commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+    files = [pathlib.Path(command["file"]).resolve() for command in commands]
+    return {file.relative_to(root).as_posix() for file in files if file.is_relative_to(root)}
+
+
+def in_package(root, build):
+    """The project's Swift files that belong to its package."""
+    command = ["swift", "package", "--package-path", root, "--scratch-path", build]
+    # SourceKit-LSP reads the index of whichever build system was used last.
+    command += ["--build-system", "native", "describe", "--type", "json"]
+    described = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    package = json.loads(described[described.index("{") :])
+    return {
+        f"{target['path']}/{source}" for target in package["targets"] for source in target["sources"]
+    }
+
+
+def prepare(root, settings, build):
+    """Gives a language server the build it needs, outside the project's directory."""
+    if settings["server"] == "clangd":
+        if submodules := settings.get("submodules"):
+            command = ["git", "submodule", "--quiet", "update", "--init", "--depth", "1", *submodules]
+            subprocess.run(command, cwd=root, check=True)
+        command = ["cmake", "-S", root, "-B", build, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+        command += [f"-D{option}" for option in settings.get("cmake", [])]
+    elif settings["server"] == "sourcekit-lsp":
+        # The newer build system puts its index where SourceKit-LSP 6.4 doesn't look.
+        command = ["swift", "build", "--build-system", "native", "--build-tests"]
+        command += ["--package-path", root, "--scratch-path", build]
+    else:
+        return
+    built = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+    )
+    if built.returncode:
+        sys.exit(f"{root.name} doesn't build:\n{built.stdout[-3000:]}")
+
+
 def measure(name, settings, args):
     root = args.work / "projects" / name
     index = args.work / "index" / name
+    build = args.work / "build" / name
     checkout(root, settings["url"], settings["commit"])
+    if "submodules" in settings:
+        # An earlier run fetched them. They aren't the project's own code.
+        command = ["git", "submodule", "--quiet", "deinit", "--force", "--all"]
+        subprocess.run(command, cwd=root, check=True)
     shutil.rmtree(index, ignore_errors=True)
     subprocess.run(
         [args.impact, "index", str(root), "--cache-dir", str(index)],
@@ -455,10 +602,18 @@ def measure(name, settings, args):
         env={**os.environ, "IMPACT_NO_ANALYTICS": "1", "IMPACT_NO_UPDATE_CHECK": "1"},
     )
     project = Project(root, index / "cache.sqlite")
+    prepare(root, settings, build)
+    not_loaded = settings.get("not_loaded", [])
+    if settings["server"] == "clangd":
+        sources = {file for file in project.by_file if not file.endswith(HEADERS)}
+        not_loaded = [*not_loaded, *sorted(sources - compiled(root, build))]
+    if settings["server"] == "sourcekit-lsp":
+        sources = {file for file in project.by_file if file.endswith(".swift")}
+        not_loaded = [*not_loaded, *sorted(sources - in_package(root, build))]
 
     candidates = sorted(project.functions, key=lambda s: (s.file, s.line, s.path))
     random.Random(args.seed).shuffle(candidates)
-    server = LanguageServer(settings["server"], root, args.work)
+    server = LanguageServer(settings["server"], root, args.work, build)
     limit = threading.Timer(args.timeout, server.close)
     limit.start()
     score = Score()
@@ -467,6 +622,12 @@ def measure(name, settings, args):
             # It only looks for references in the packages of files it has open.
             for file in sorted(project.by_file):
                 server.open(file)
+        names_only = settings["server"] in ("clangd", "sourcekit-lsp")
+        witnesses = set()
+        if settings["server"] == "sourcekit-lsp":
+            for file, line, column in project.requirements():
+                for place in server.ask("textDocument/implementation", file, line, column) or []:
+                    witnesses.add((path_of(place["uri"]), place["range"]["start"]["line"]))
         for function in candidates:
             if score.functions == args.sample:
                 break
@@ -477,6 +638,7 @@ def measure(name, settings, args):
                 or short == "__init__"
                 or not re.fullmatch(r"[A-Za-z_]\w*", short)
                 or project.is_in_macro(function)
+                or (names_only and function.file.startswith(tuple(not_loaded)))
                 or (settings["server"] == "gopls" and not function.file.endswith(".go"))
                 or (settings["server"] == "kotlin-lsp" and not function.file.endswith(".kt"))
             ):
@@ -491,6 +653,22 @@ def measure(name, settings, args):
                 # It counts calls of an override as calls of the overridden method.
                 score.families += 1
                 continue
+            identity = None
+            if settings["server"] == "clangd":
+                identity = server.identities(function.file, *position)
+                if not identity:
+                    score.macros += 1
+                    continue
+                if server.is_virtual(function.file, *position):
+                    score.families += 1
+                    continue
+            if settings["server"] == "sourcekit-lsp" and (
+                project.is_override(function, position)
+                or (root / function.file, position[0]) in witnesses
+                or server.is_interchangeable(function.file, *position)
+            ):
+                score.families += 1
+                continue
             try:
                 declaration = project.lines(function.file)[function.line - 1]
                 is_method = not re.match(r"func\s+\w", declaration)
@@ -498,7 +676,9 @@ def measure(name, settings, args):
                     if server.is_interchangeable(function.file, *position):
                         score.families += 1
                         continue
-                references = server.references(function.file, *position)
+                references = server.references(
+                    function.file, *position, project, short if names_only else None
+                )
             except RuntimeError as error:
                 if settings["server"] != "gopls" or "no package metadata" not in str(error):
                     raise
@@ -512,18 +692,27 @@ def measure(name, settings, args):
                 # It answers for every method overriding the same one at once.
                 score.families += 1
                 continue
-            score.add(project, function, references, settings.get("not_loaded", []))
+            deciding = server if identity else None
+            score.add(project, function, references, not_loaded, deciding, identity)
     finally:
         limit.cancel()
         server.close()
 
+    if not score.callers:
+        sys.exit(f"{name}: the language server found no callers at all. Is the project indexed?")
     cells = [name, str(score.functions), percent(score.found, score.callers)]
     cells += [percent(score.right[tier], score.listed[tier]) for tier in TIERS]
     print("| " + " | ".join(cells) + " |", flush=True)
     if score.families:
         print(f"{name}: skipped {score.families} overriding or implementing methods", file=sys.stderr)
-    if score.in_java:
-        print(f"{name}: skipped {len(score.in_java)} references in Java files", file=sys.stderr)
+    if score.not_read:
+        print(f"{name}: skipped {len(score.not_read)} references in files impact doesn't read", file=sys.stderr)
+    if server.unwritten:
+        print(f"{name}: skipped {server.unwritten} references that don't name it", file=sys.stderr)
+    if score.macros:
+        print(f"{name}: skipped {score.macros} macros indexed as functions", file=sys.stderr)
+    if score.undecided:
+        print(f"{name}: skipped {score.undecided} callers clangd can't decide on", file=sys.stderr)
     if score.unanswered:
         print(f"{name}: skipped {score.unanswered} functions not in the build", file=sys.stderr)
     for title, found in (("missed", score.misses), ("wrong exact", score.wrong)):

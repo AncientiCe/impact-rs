@@ -70,5 +70,40 @@
     "url": "https://github.com/square/moshi",
     "commit": "fda59acd68a0fc884c16f659fcaa899d67d3e7ec",
     "server": "kotlin-lsp"
+  },
+  "argument-parser": {
+    "url": "https://github.com/apple/swift-argument-parser",
+    "commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141",
+    "server": "sourcekit-lsp"
+  },
+  "swiftformat": {
+    "url": "https://github.com/nicklockwood/SwiftFormat",
+    "commit": "907437ed88aae927eb2c29b9aeeeb203b5ae40ef",
+    "server": "sourcekit-lsp"
+  },
+  "vapor": {
+    "url": "https://github.com/vapor/vapor",
+    "commit": "7bb6ad2c83fd7e9b2f68306c2255dd0e5e14f7f0",
+    "server": "sourcekit-lsp"
+  },
+  "leveldb": {
+    "url": "https://github.com/google/leveldb",
+    "commit": "29465588d3dfdc80fba5e198037582b8fdb5dd60",
+    "server": "clangd",
+    "submodules": ["third_party/googletest"],
+    "cmake": ["LEVELDB_BUILD_BENCHMARKS=OFF"],
+    "not_loaded": ["benchmarks/"]
+  },
+  "fmt": {
+    "url": "https://github.com/fmtlib/fmt",
+    "commit": "427452b47f22ca267dae6604044d1d3ae63ee3d0",
+    "server": "clangd"
+  },
+  "catch2": {
+    "url": "https://github.com/catchorg/Catch2",
+    "commit": "f4cea5c4f1d865215adb359ccb0b50fdbdb1711d",
+    "server": "clangd",
+    "cmake": ["CATCH_DEVELOPMENT_BUILD=ON"],
+    "not_loaded": ["extras/", "third_party/"]
   }
 }
