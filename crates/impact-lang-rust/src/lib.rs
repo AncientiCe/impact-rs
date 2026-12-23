@@ -502,7 +502,6 @@ fn push_method(out: &mut Vec<SymbolDecl>, method: &Method, path: &str, is_test: 
         is_default_export: false,
         is_abstract: false,
         method: Some(MethodShape {
-            owner: method.type_name.to_string(),
             signature: method.parameter.clone(),
         }),
     });

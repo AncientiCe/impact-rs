@@ -492,3 +492,144 @@ fn ts_test_title_ending_in_brackets_is_no_function_of_that_name() {
     let project = Project::index("ts_bracket_titles");
     assert_eq!(project.direct("options::string[]"), vec![]);
 }
+
+/// caddy has a `context.go` of its own, which every `context.WithValue` of the standard
+/// library was an `Exact` caller of. `go.mod` says which imports are the project's.
+#[test]
+fn go_standard_library_is_not_a_file_of_the_same_name() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("context::Context::WithValue"),
+        exact(&["web::Root"])
+    );
+    assert_eq!(project.direct("context::Background"), exact(&["web::Root"]));
+}
+
+/// The type of a value decides whose method a call reaches, wherever it is stated: a
+/// function's result, a field, a range, an embedded type, in any file of any package.
+#[test]
+fn go_method_calls_follow_types_across_files() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("store::open::Store::Load"),
+        exact(&["Loader::Load", "Server::Handle", "web::Each", "web::Opened"])
+    );
+    assert_eq!(
+        project.direct("store::open::Cache::Load"),
+        exact(&["Loader::Load", "web::Literal", "web::Shadowed"])
+    );
+    assert_eq!(
+        project.direct("store::store::Logger::Print"),
+        exact(&["web::Shadowed"])
+    );
+}
+
+#[test]
+fn go_embedded_methods_belong_to_the_type_declaring_them() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("store::store::Base::Close"),
+        exact(&["Closer::Close", "web::Closed"])
+    );
+    assert_eq!(
+        project.direct("store::open::Cache::Close"),
+        exact(&["Closer::Close"])
+    );
+}
+
+#[test]
+fn go_functions_used_as_values_are_dependents() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("store::open::Validate"),
+        exact(&["web::Checked"])
+    );
+    assert_eq!(
+        project.direct("web::handler::Server::Handle"),
+        exact(&["Server::Routes"])
+    );
+}
+
+/// A package is one directory. The one below it is another, with names of its own.
+#[test]
+fn go_package_does_not_include_the_directories_below_it() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("web::handler::render"),
+        exact(&["handler::pages"])
+    );
+    assert_eq!(
+        project.direct("web::admin::admin::render"),
+        exact(&["admin::Page"])
+    );
+}
+
+#[test]
+fn go_methods_of_a_generic_type_belong_to_the_type() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("store::list::List::Append"),
+        exact(&["list::Fill"])
+    );
+}
+
+/// An interface made of others is satisfied by a type with all of their methods, its own or
+/// those of a type it embeds. `Broken` has only one of them.
+#[test]
+fn go_interface_embedding_another_is_linked_to_its_implementations() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("service::service::Service::Name"),
+        exact(&["Base::Name", "Cache::Name", "service::Shutdown"])
+    );
+    assert_eq!(
+        project.direct("service::service::Closer::Close"),
+        exact(&[
+            "Base::Close",
+            "Broken::Close",
+            "Cache::Close",
+            "service::Shutdown"
+        ])
+    );
+}
+
+/// A function or type from outside the project can hand back one of the project's own when
+/// it was given it. That isn't certain, so such a call is never `Exact`.
+#[test]
+fn go_values_passed_through_a_library_keep_their_callers() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("store::registry::Registry::Register"),
+        vec![
+            ("shared::UseCurrent".into(), "Probable".into()),
+            ("shared::UseShared".into(), "Probable".into()),
+        ]
+    );
+}
+
+#[test]
+fn go_generic_functions_keep_callers_that_state_the_types() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("store::convert::Convert"),
+        exact(&["convert::One", "generic::Explicit"])
+    );
+    assert_eq!(
+        project.direct("store::convert::One"),
+        exact(&["generic::Explicit", "generic::Passed"])
+    );
+    assert_eq!(
+        project.direct("store::convert::Converter::Run"),
+        exact(&["generic::Explicit"])
+    );
+}
+
+/// `min` is Go's own only where the package doesn't declare another.
+#[test]
+fn go_function_named_like_a_builtin_keeps_its_callers() {
+    let project = Project::index("go_packages");
+    assert_eq!(
+        project.direct("tools::limits::min"),
+        exact(&["limits::Shortest"])
+    );
+}

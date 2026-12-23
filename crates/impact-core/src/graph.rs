@@ -3,14 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 /// What makes a method comparable with an interface's method spec for structural
-/// satisfaction (see `linker::implementations`): the type it belongs to, and its
-/// signature.
+/// satisfaction (see `Directories::implementations`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodShape {
-    /// The type declaring this method, named the same way for every method it has —
-    /// independent of which file each one sits in, since a Go type's methods can be
-    /// spread across its package's files.
-    pub owner: String,
     /// The parameter and result types, in a form two methods agree on exactly when their
     /// signatures match. `None` when the adapter can't state it — for an interface's spec,
     /// that keeps the whole interface out of satisfaction matching, since a type matching
@@ -80,7 +75,7 @@ pub struct Node {
     /// `Resolver::in_module` can read it without a second lookup.
     pub is_abstract: bool,
     /// See `SymbolDecl::method` — carried through unchanged onto the graph node so
-    /// `linker::implementations` can read it without a second lookup.
+    /// `Directories` can read it without a second lookup.
     pub method: Option<MethodShape>,
 }
 
@@ -91,6 +86,9 @@ pub enum EdgeKind {
     /// A class to the class or interface it extends. A dependency like `References`, and
     /// what the linker follows to find a method the class inherits instead of declaring.
     Extends,
+    /// What a function returns, a variable or field holds, or a type is made of. Only tells
+    /// the linker where a call on it goes (see `Directories`); never an edge of the graph.
+    HasType,
     Implements,
     Contains,
     Imports,

@@ -30,6 +30,15 @@ pub struct FileAst {
 /// no call site's name can ever resolve here by accident.
 pub const MODULE_SCOPE: &str = "<module>";
 
+/// The module a dependency that isn't part of the project is put under. Nothing is indexed
+/// there.
+pub const EXTERNAL: &str = "<external>";
+
+/// Put in front of an import's full path (`<import>::example.com::shop::store`) by an adapter
+/// for a language that imports by one, so that the linker can tell from the manifests which
+/// directory it is, or that it isn't the project's (see `RefTarget::Module`).
+pub const IMPORTED: &str = "<import>";
+
 /// A symbol found in one file, before it's turned into a graph `Node`. The indexer
 /// (not the adapter) computes the symbol's stable `NodeId`, so adapters don't need to
 /// know about project identity.
@@ -69,7 +78,7 @@ pub struct SymbolDecl {
     /// cost the implementation its own confidence. A call the adapter could tie to the
     /// interface itself reaches the spec through its own, type-scoped reference.
     pub is_abstract: bool,
-    /// A method's owner and signature, for linking an interface's method specs to the
+    /// A method's signature, for linking an interface's method specs to the
     /// methods satisfying them (see `MethodShape`). Filled in by an adapter whose
     /// language satisfies interfaces structurally — Go, so far — for interface specs
     /// (`is_abstract`) and concrete methods alike. Rust fills it in for every function of
@@ -92,6 +101,10 @@ pub enum RefTarget {
     /// contains those segments (see `Resolver::in_module`), which is what lets a
     /// directory-scoped language (Go, Kotlin) and a file-scoped one (TypeScript, Rust)
     /// share one rule.
+    ///
+    /// A last segment of `*` (`store::*`) means any file right in the directory in front of
+    /// it, and no deeper. The reference's `to_name` is then an expression (see
+    /// `Directories`).
     Module(String),
     /// The adapter resolved the name to a *default* import: the module a default
     /// import/`export ... from` bound the name to, where — unlike `Module` — the name at

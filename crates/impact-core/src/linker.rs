@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::adapter::{ContractRef, ContractRole, PackageDecl, RefDecl, RefTarget, MODULE_SCOPE};
+use crate::adapter::{
+    ContractRef, ContractRole, PackageDecl, RefDecl, RefTarget, EXTERNAL, MODULE_SCOPE,
+};
+use crate::directories::{Directories, Resolved};
 use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
 
 /// Resolves a name (however precisely an adapter or a user could state it) against a
@@ -122,10 +125,6 @@ struct Evidence {
 /// What an adapter calls the crate root when a file's path alone doesn't show where the
 /// crate starts (see `Resolver::at_crate_root`).
 const UNKNOWN_CRATE_ROOT: &str = "crate";
-
-/// The module a dependency that isn't part of the project is put under. Nothing is indexed
-/// there.
-const EXTERNAL: &str = "<external>";
 
 /// How many re-exports one name is followed through before giving up. Real chains are a
 /// handful long.
@@ -1251,85 +1250,6 @@ fn is_under(file: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// An `Implements` edge from every method of a type satisfying an interface to the spec it
-/// satisfies — structural satisfaction, the way Go decides it with no `implements` clause
-/// to read: a type implements an interface when it has every method the interface
-/// declares, each with the same signature. Nothing in the implementing type's source names
-/// the interface (an adapter package implementing a port usually doesn't), so this is the
-/// only evidence linking the two, and it's the same evidence the compiler uses, hence
-/// `Exact`.
-///
-/// Matching reads `Node::method`, which only an adapter for a structurally typed language
-/// fills in. An interface is skipped when any of its specs has no signature (see
-/// `MethodShape::signature`), since then its method set isn't fully known; so is a match
-/// across languages.
-fn implementations(graph: &SymbolGraph) -> Vec<Edge> {
-    type Methods<'g> = HashMap<&'g str, (&'g NodeId, Option<&'g str>)>;
-    let mut interfaces: HashMap<(&str, &str), Methods> = HashMap::new();
-    let mut types: HashMap<(&str, &str), Methods> = HashMap::new();
-    for node in graph.nodes() {
-        let Some(method) = &node.method else {
-            continue;
-        };
-        let name = node
-            .qualified_path
-            .rsplit("::")
-            .next()
-            .unwrap_or(&node.qualified_path);
-        let owners = if node.is_abstract {
-            &mut interfaces
-        } else {
-            &mut types
-        };
-        owners
-            .entry((node.language.as_str(), method.owner.as_str()))
-            .or_default()
-            .insert(name, (&node.id, method.signature.as_deref()));
-    }
-
-    // Types keyed by each method name they have, so an interface is only compared with
-    // the types sharing one of its method names rather than every type in the project.
-    let mut by_method: HashMap<(&str, &str), Vec<&Methods>> = HashMap::new();
-    for ((language, _), methods) in &types {
-        for name in methods.keys() {
-            by_method.entry((language, name)).or_default().push(methods);
-        }
-    }
-
-    let mut edges = Vec::new();
-    for ((language, _), specs) in &interfaces {
-        if specs.values().any(|(_, signature)| signature.is_none()) {
-            continue;
-        }
-        let Some(first) = specs.keys().min() else {
-            continue;
-        };
-        let Some(candidates) = by_method.get(&(*language, *first)) else {
-            continue;
-        };
-        for methods in candidates {
-            let satisfies = specs.iter().all(|(name, (_, signature))| {
-                methods
-                    .get(name)
-                    .is_some_and(|(_, own)| own.is_some() && own == signature)
-            });
-            if !satisfies {
-                continue;
-            }
-            for (name, (spec, _)) in specs {
-                let (method, _) = methods[name];
-                edges.push(Edge {
-                    from: method.clone(),
-                    to: (*spec).clone(),
-                    kind: EdgeKind::Implements,
-                    confidence: Confidence::Exact,
-                });
-            }
-        }
-    }
-    edges
-}
-
 /// Resolves adapter-emitted `RefDecl`s and `ContractRef`s into graph `Edge`s. This is
 /// structural (name + qualified-path matching), not semantic — it doesn't know about
 /// types, traits, or scope, so a name that could plausibly resolve to several candidates
@@ -1355,6 +1275,7 @@ pub fn link(
     packages: &[(String, PackageDecl)],
 ) -> Vec<Edge> {
     let resolver = Resolver::build(graph);
+    let directories = Directories::new(graph, packages, refs);
     let packages = Packages::new(packages);
     let evidence = Evidence {
         reexports: std::rc::Rc::new(Reexports::from_refs(refs, |barrel, r| {
@@ -1378,14 +1299,30 @@ pub fn link(
 
     // A function that calls the same thing twice depends on it once.
     let mut seen_refs = HashSet::new();
-    for r in refs {
+    for r in refs.iter().filter(|r| r.kind != EdgeKind::HasType) {
         if !seen_refs.insert((&r.from_qualified_path, &r.to_name, r.kind, &r.to_target)) {
             continue;
         }
         let from_ids = resolver.enclosing_symbol(&r.from_qualified_path);
         for from_id in &from_ids {
             let (language, package) = owners.get(from_id).copied().unwrap_or_default();
-            let rewritten = package.and_then(|p| packages.rewrite(p, r));
+            let rewritten = if Directories::handles(r) {
+                let file = graph.node(from_id).map_or("", |n| n.file.as_str());
+                match directories.resolve(r, language, file) {
+                    Resolved::To(found) => {
+                        edges.extend(found.into_iter().map(|(to, confidence)| Edge {
+                            from: from_id.clone(),
+                            to,
+                            kind: r.kind,
+                            confidence,
+                        }));
+                        continue;
+                    }
+                    Resolved::ByName(by_name) => Some(by_name),
+                }
+            } else {
+                package.and_then(|p| packages.rewrite(p, r))
+            };
             let resolved_ref = rewritten.as_ref().unwrap_or(r);
             // Test code may also reach dev-only dependencies: a test function, a file
             // outside the package's shipped source (an integration test, a bench), or a
@@ -1448,7 +1385,7 @@ pub fn link(
         }
     }
 
-    edges.extend(implementations(graph));
+    edges.extend(directories.implementations().iter().cloned());
 
     for cr in contract_refs {
         let Some((symbol_ids, confidence)) = resolver.resolve(&cr.symbol_name) else {

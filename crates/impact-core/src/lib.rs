@@ -3,6 +3,7 @@ pub mod cache;
 pub mod change;
 pub mod config;
 pub mod diff;
+pub mod directories;
 pub mod engine;
 pub mod graph;
 pub mod indexer;
@@ -12,7 +13,7 @@ pub mod workspace;
 
 pub use adapter::{
     ContractRef, ContractRole, FileAst, LanguageAdapter, PackageDecl, PackageDependency, RefDecl,
-    RefTarget, SymbolDecl, MODULE_SCOPE,
+    RefTarget, SymbolDecl, EXTERNAL, IMPORTED, MODULE_SCOPE,
 };
 pub use cache::Cache;
 pub use change::{parse_change, ChangeSpec, ParseChangeError};

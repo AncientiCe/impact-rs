@@ -8,10 +8,29 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 - The GitHub Action has a `v1` tag: `uses: AncientiCe/impact-rs@v1`.
 - `scripts/accuracy` measures `impact` against language servers on six open-source projects.
+- Go: a function or method used as a value (`Run: serve`, `mux.Handle("/", s.handle)`) is
+  now a dependent, also in a package-level variable.
+- Go: an interface that embeds others is linked to the types implementing it, and a type
+  counts the methods it gets from the types it embeds.
+
+### Changed
+
+- Go: `go.mod` is read, so an import means exactly the directory it names. Imports from
+  outside the project no longer match a folder or file of the same name: every use of the
+  standard library's `context.WithValue` counted as an `exact` caller of a project's own
+  `context.go`.
+- Go: a method call goes to the type its receiver has, followed through function results,
+  fields, variables, ranges and embedded types in any file of the project. Such calls are now
+  `exact`, where most were `probable` or `heuristic` guesses by name. On 200 functions each of
+  four projects, the callers listed as `heuristic` went from 1,044 to 36, while the share of
+  real callers found went from 93-100% to 100%.
 
 ### Fixed
 
 - A source file that isn't valid UTF-8 no longer stops the whole project from being indexed.
+- Go: a package no longer includes the packages in the folders below it.
+- Go: methods of a generic type (`func (l *List[T]) Append`) belong to the type, not to its
+  parameter `T`, and every type in a `type ( ... )` group is indexed.
 - Rust: functions of one name on one type are no longer merged into one. A type's
   `From<String>` and `From<&str>`, or its `Display` and `Debug`, are now separate symbols,
   shown as `Body::from[From<String>]`. A call goes to the one that takes its argument's type
