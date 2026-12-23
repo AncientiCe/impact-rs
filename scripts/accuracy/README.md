@@ -17,7 +17,7 @@ impact 0.13.0, 200 functions per project, seed 2026, measured on Windows on 2026
 
 "Callers found" counts every confidence tier. "Right" is the share of the callers listed in a tier that the language server confirms.
 
-19 of axum's 26 wrong `exact` results are callers of `Body::from`, which has one implementation per source type. `impact` treats them as one function.
+19 of axum's 26 wrong `exact` results are callers of `Body::from`, which has one implementation per source type. `impact` 0.13.0 treats them as one function. Later versions don't.
 
 Go, Kotlin, Swift and C++ have not been measured.
 
@@ -43,6 +43,7 @@ Each project takes up to about a minute. `--show` prints missed callers and wron
 - A caller counts as found if `impact` lists the function the reference stands in, or anything around that function.
 - Imports, comments and declarations of the same name (an override, an overload) are not callers.
 - Python's `__init__` is left out, because Pyright doesn't list the places that construct a class.
+- Functions written inside a `macro_rules!` are left out, because rust-analyzer lists no references to them. (0.13.0 doesn't index any.)
 - For Hono and Zod, methods that override or are overridden are left out (19 and 36 here), because the TypeScript server answers for all of them at once.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.
 

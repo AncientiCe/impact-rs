@@ -42,6 +42,11 @@ NOT_SHIPPED = re.compile(r"test|spec|bench|example|fixture|__")
 Symbol = collections.namedtuple("Symbol", "id path file line end_line kind")
 
 
+def name_of(path):
+    """A function's own name: `from` in `body::Body::from[From<String>]`."""
+    return re.sub(r"(?<=.)\[.*\]$", "", path.split("::")[-1])
+
+
 def path_of(uri):
     """The path a `file://` address names. Servers write a drive as `/c%3A/` or `/C:/`."""
     path = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
@@ -211,7 +216,9 @@ class Project:
             "SELECT from_id, to_id, confidence FROM edges WHERE kind != '\"Imports\"'"
         ):
             if source != target and source in self.symbols:
-                self.callers[target][source] = confidence.strip('"')
+                # Two calls can tie the same caller with different certainty.
+                tiers = (confidence.strip('"'), self.callers[target].get(source, TIERS[-1]))
+                self.callers[target][source] = min(tiers, key=TIERS.index)
         connection.close()
 
     def lines(self, file):
@@ -235,7 +242,7 @@ class Project:
 
     def declaration(self, symbol):
         """The 0-based line and UTF-16 column of a function's own name."""
-        name = symbol.path.split("::")[-1]
+        name = name_of(symbol.path)
         lines = self.lines(symbol.file)
         first = symbol.line - 1
         if symbol.file.endswith(".py"):
@@ -249,6 +256,20 @@ class Project:
             if match := re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", line):
                 return number, len(line[: match.start()].encode("utf-16-le")) // 2
         return None
+
+    def is_in_macro(self, symbol):
+        """Whether a function is written in a `macro_rules!`.
+
+        rust-analyzer finds where a call to one goes, but lists no references to it.
+        """
+        if not symbol.file.endswith(".rs"):
+            return False
+        lines = self.lines(symbol.file)
+        for number in range(symbol.line - 1, -1, -1):
+            if match := re.match(r"(\s*)macro_rules!", lines[number]):
+                closing = match[1] + "}"
+                return not any(line.rstrip() == closing for line in lines[number : symbol.line - 1])
+        return False
 
     def is_import(self, file, line):
         """Whether a line is part of an import, or of a re-export, however many lines long."""
@@ -310,7 +331,7 @@ class Score:
         self.wrong = []
 
     def add(self, project, function, references, not_loaded):
-        name = function.path.split("::")[-1]
+        name = name_of(function.path)
         listed = project.callers[function.id]
         uses = []
         for file, line in references:
@@ -395,12 +416,13 @@ def measure(name, settings, args):
         for function in candidates:
             if score.functions == args.sample:
                 break
-            short = function.path.split("::")[-1]
+            short = name_of(function.path)
             # Pyright lists no reference to `__init__` where a class is constructed.
             if (
                 NOT_SHIPPED.search(function.file)
                 or short == "__init__"
                 or not re.fullmatch(r"[A-Za-z_]\w*", short)
+                or project.is_in_macro(function)
             ):
                 continue
             position = project.declaration(function)
