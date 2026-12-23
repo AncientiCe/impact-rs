@@ -1,0 +1,381 @@
+//! Misses and false matches found by comparing `impact` with each language's own compiler
+//! tooling on well-known open-source projects. Every fixture is the smallest copy of a
+//! shape those projects use.
+
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+struct Project {
+    root: PathBuf,
+    cache: tempfile::TempDir,
+}
+
+impl Project {
+    fn index(name: &str) -> Self {
+        let project = Self {
+            root: fixture(name),
+            cache: tempfile::tempdir().unwrap(),
+        };
+        project.run(&["index", project.root.to_str().unwrap()], "");
+        project
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Value {
+        let output = Command::cargo_bin("impact")
+            .unwrap()
+            .current_dir(&self.root)
+            .args(args)
+            .arg("--json")
+            .arg("--cache-dir")
+            .arg(self.cache.path())
+            .write_stdin(stdin)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "impact {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// The DIRECT dependents of `symbol`, as `last::two segments` and confidence.
+    fn direct(&self, symbol: &str) -> Vec<(String, String)> {
+        let report = self.run(&["change", &format!("change signature of {symbol}")], "");
+        let mut found: Vec<(String, String)> = report["direct"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let path = d["path"].as_str().unwrap();
+                let segments: Vec<&str> = path.split("::").collect();
+                let short = segments[segments.len().saturating_sub(2)..].join("::");
+                (short, d["confidence"].as_str().unwrap().to_string())
+            })
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+fn exact(paths: &[&str]) -> Vec<(String, String)> {
+    paths
+        .iter()
+        .map(|p| (p.to_string(), "Exact".to_string()))
+        .collect()
+}
+
+fn has(found: &[(String, String)], path: &str) -> Option<String> {
+    found
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, confidence)| confidence.clone())
+}
+
+/// `axum/` holds the crate `axum`: its own paths already start with the crate's name, so
+/// reading that as an import of the crate rewrote `webby::src::routing` a second time and
+/// lost every call inside the crate.
+#[test]
+fn rust_crate_in_a_folder_of_its_own_name_keeps_its_callers() {
+    let project = Project::index("rust_same_named_crate");
+    assert_eq!(
+        project.direct("webby::src::routing::set_length"),
+        exact(&["Router::finish", "routing::outer"])
+    );
+}
+
+#[test]
+fn rust_self_and_turbofish_paths_reach_their_own_type() {
+    let project = Project::index("rust_same_named_crate");
+    assert_eq!(
+        project.direct("webby::src::routing::Router::with_state"),
+        exact(&["Router::new"])
+    );
+    assert_eq!(
+        project.direct("webby::src::routing::Router::new"),
+        exact(&["routing::typed"])
+    );
+    assert_eq!(project.direct("webby::src::routing::Route::new"), vec![]);
+    assert_eq!(
+        project.direct("webby::src::routing::Router::convert"),
+        exact(&["Router::convert_unit"])
+    );
+}
+
+#[test]
+fn rust_call_in_a_match_guard_is_a_caller() {
+    let project = Project::index("rust_same_named_crate");
+    assert_eq!(
+        project.direct("webby::src::routing::Router::peek"),
+        exact(&["Router::bump"])
+    );
+}
+
+#[test]
+fn rust_reexports_are_followed_into_the_crate_they_come_from() {
+    let project = Project::index("rust_same_named_crate");
+    assert_eq!(
+        project.direct("webby-core::src::body::Body::empty"),
+        exact(&["Router::finish"])
+    );
+    assert_eq!(
+        project.direct("webby-core::src::status::ok"),
+        exact(&["routing::status"])
+    );
+}
+
+#[test]
+fn rust_parameter_types_decide_a_method_call() {
+    let project = Project::index("rust_same_named_crate");
+    assert_eq!(
+        has(
+            &project.direct("webby::src::routing::Router::finish"),
+            "routing::takes"
+        ),
+        Some("Exact".to_string())
+    );
+}
+
+/// `matches` is a method of `str`, so a call to it on a value of unknown type is weak
+/// evidence even when the project has only one function of that name.
+#[test]
+fn rust_standard_library_method_name_is_only_a_heuristic_match() {
+    let project = Project::index("rust_same_named_crate");
+    assert_eq!(
+        project.direct("webby-core::src::body::Body::matches"),
+        vec![("body::count".to_string(), "Heuristic".to_string())]
+    );
+}
+
+#[test]
+fn python_nested_function_calls_belong_to_the_function_around_them() {
+    let project = Project::index("python_classes");
+    let callers = project.direct("shop::orders::total");
+    assert_eq!(has(&callers, "orders::register"), Some("Exact".to_string()));
+    assert_eq!(
+        has(&callers, "test_shop::test_total"),
+        Some("Exact".to_string())
+    );
+    assert_eq!(has(&callers, "test_shop::test_shadowed"), None);
+}
+
+#[test]
+fn python_inherited_method_and_base_class_are_found() {
+    let project = Project::index("python_classes");
+    assert_eq!(
+        project.direct("shop::base::Model::save"),
+        exact(&["Order::close"])
+    );
+    assert!(has(&project.direct("shop::base::Model"), "orders::Order").is_some());
+}
+
+#[test]
+fn python_property_reads_are_dependents() {
+    let project = Project::index("python_classes");
+    assert_eq!(
+        project.direct("shop::orders::Order::price"),
+        exact(&["orders::total"])
+    );
+    assert_eq!(
+        project.direct("shop::base::Model::label"),
+        vec![("test_shop::test_label".to_string(), "Probable".to_string())]
+    );
+}
+
+#[test]
+fn python_decorators_and_callbacks_are_dependents() {
+    let project = Project::index("python_classes");
+    assert_eq!(
+        project.direct("shop::orders::audited"),
+        exact(&["Order::close"])
+    );
+    assert_eq!(
+        project.direct("shop::orders::by_price"),
+        exact(&["orders::sort_orders"])
+    );
+}
+
+#[test]
+fn python_known_receiver_types_pick_one_method() {
+    let project = Project::index("python_classes");
+    assert_eq!(
+        project.direct("shop::orders::Money::add"),
+        exact(&["Order::close"])
+    );
+    assert_eq!(project.direct("shop::orders::Order::add"), vec![]);
+    assert_eq!(
+        project.direct("shop::orders::Order::close"),
+        exact(&["test_shop::test_close"])
+    );
+    // `dict(..).items()` is the built-in's.
+    assert!(project
+        .direct("shop::orders::Order::items")
+        .iter()
+        .all(|(_, confidence)| confidence == "Heuristic"));
+}
+
+#[test]
+fn ts_constructing_a_class_depends_on_it() {
+    let project = Project::index("ts_classes");
+    let class = project.direct("context::Context");
+    assert_eq!(has(&class, "app::create"), Some("Exact".to_string()));
+    assert_eq!(
+        project.direct("context::Context::constructor"),
+        exact(&["app::create", "app::finish"])
+    );
+}
+
+#[test]
+fn ts_annotated_receiver_picks_its_own_class() {
+    let project = Project::index("ts_classes");
+    assert_eq!(
+        project.direct("context::Context::json"),
+        exact(&["app::handle"])
+    );
+    assert_eq!(project.direct("context::Other::json"), vec![]);
+    assert_eq!(
+        project.direct("context::Context::wrap"),
+        exact(&["Context::json"])
+    );
+    assert_eq!(project.direct("context::Other::wrap"), vec![]);
+}
+
+#[test]
+fn ts_inherited_method_and_getter_are_found() {
+    let project = Project::index("ts_classes");
+    assert_eq!(
+        project.direct("context::Base::close"),
+        exact(&["app::finish"])
+    );
+    let readers = project.direct("context::Context::url");
+    assert_eq!(has(&readers, "app::handle"), Some("Exact".to_string()));
+    // Any object can have a `url`, so the name alone is weak evidence.
+    assert_eq!(has(&readers, "app::untyped"), Some("Heuristic".to_string()));
+}
+
+#[test]
+fn ts_interface_used_in_a_signature_is_a_dependency() {
+    let project = Project::index("ts_classes");
+    let users = project.direct("context::Options");
+    assert_eq!(has(&users, "app::create"), Some("Exact".to_string()));
+}
+
+/// `cache.get()` on a `Map` must not look like a likely call of the project's one `get`.
+#[test]
+fn ts_builtin_method_name_is_never_a_probable_match() {
+    let project = Project::index("ts_classes");
+    assert!(project
+        .direct("context::Context::get")
+        .iter()
+        .all(|(_, confidence)| confidence == "Heuristic"));
+}
+
+/// `@shop/core` is the monorepo's own package, not one from `node_modules`, and what its
+/// index passes on, namespaces included, is reached through it.
+#[test]
+fn ts_workspace_package_imports_reach_the_package() {
+    let project = Project::index("ts_monorepo");
+    assert_eq!(
+        project.direct("money::round"),
+        exact(&["main::price"]),
+        "through `import * as money` and `export {{ money }}`"
+    );
+    let users = project.direct("schema::build");
+    assert_eq!(has(&users, "main::pick"), Some("Exact".to_string()));
+}
+
+/// A closure bound to a local of a test block is no symbol. Its calls used to vanish with
+/// it instead of belonging to the block.
+#[test]
+fn ts_calls_in_a_local_closure_belong_to_the_block_around_it() {
+    let project = Project::index("ts_monorepo");
+    let users = project.direct("schema::build");
+    assert_eq!(
+        has(&users, "main.test::schemas"),
+        Some("Exact".to_string()),
+        "{users:?}"
+    );
+}
+
+/// Calling an interface's method runs an implementation of it, and only one of those.
+#[test]
+fn ts_call_through_an_interface_reaches_its_implementations() {
+    let project = Project::index("ts_monorepo");
+    assert_eq!(
+        project.direct("TrieRouter::dispatch"),
+        vec![("main::serve".to_string(), "Probable".to_string())]
+    );
+    assert_eq!(project.direct("Unrelated::dispatch"), vec![]);
+}
+
+/// `import shop from '@shop/core'` asks for the index's default export. It has none, and
+/// the one of a module below it is not it.
+#[test]
+fn ts_default_import_is_not_some_other_modules_default() {
+    let project = Project::index("ts_monorepo");
+    assert_eq!(project.direct("money::format"), vec![]);
+}
+
+/// `interface Schema` and `const Schema` are one symbol, and a change to the constant's
+/// body is a change to it.
+#[test]
+fn ts_change_to_a_constant_sharing_an_interface_name_is_seen() {
+    let project = Project::index("ts_monorepo");
+    let diff = "\
+--- a/packages/core/src/schema.ts
++++ b/packages/core/src/schema.ts
+@@ -6 +6 @@
+-  return { kind: '' }
++  return { kind }
+";
+    let report = project.run(&["diff"], diff);
+    let direct: Vec<&str> = report["direct"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        direct.contains(&"packages::app::src::main::define"),
+        "{direct:?}"
+    );
+}
+
+/// Plain `git diff` surrounds a change with context lines. The untouched function they
+/// belong to used to count as changed, which dropped it from the callers.
+#[test]
+fn diff_context_lines_are_not_changes() {
+    let project = Project::index("python_classes");
+    let diff = "\
+--- a/shop/orders.py
++++ b/shop/orders.py
+@@ -48,7 +48,7 @@ def total(order: t.Optional[Order]):
+     return order.price
+ 
+ 
+ def sort_orders(orders):
+-    return sorted(orders)
++    return sorted(orders, key=by_price)
+ 
+ 
+ def register(app):
+";
+    let source = std::fs::read_to_string(project.root.join("shop/orders.py")).unwrap();
+    let line = source
+        .lines()
+        .position(|l| l.contains("key=by_price"))
+        .unwrap()
+        + 1;
+    let diff = diff.replace("-48,7 +48,7", &format!("-{0},8 +{0},8", line - 4));
+    let report = project.run(&["diff"], &diff);
+    assert_eq!(report["direct"], serde_json::json!([]));
+    assert_eq!(report["indirect"], serde_json::json!([]));
+}

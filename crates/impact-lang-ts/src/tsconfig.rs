@@ -105,6 +105,84 @@ pub fn load_path_aliases(project_root: &Path) -> Vec<PathAlias> {
     aliases
 }
 
+/// How many directories below the project root a workspace package is looked for
+/// (`packages/group/name`).
+const PACKAGE_DEPTH: usize = 3;
+
+/// The project's own packages, as aliases: in a monorepo `import { x } from '@shop/core'`
+/// reaches `packages/core`, not `node_modules`. A package's sources are taken to be in its
+/// `src/` when it has one. What its manifest's `exports` maps where isn't read.
+pub fn load_workspace_packages(project_root: &Path) -> Vec<PathAlias> {
+    let mut packages = Vec::new();
+    find_packages(project_root, "", PACKAGE_DEPTH, &mut packages);
+    // `@shop/core-utils/x` must not be read as a path into `@shop/core`, and the wildcard
+    // includes the slash, so the order only has to be stable.
+    packages.sort();
+    packages
+        .into_iter()
+        .flat_map(|(name, dir)| {
+            let alias = |has_wildcard: bool, pattern: String, target: String| PathAlias {
+                pattern_prefix: pattern,
+                pattern_suffix: String::new(),
+                has_wildcard,
+                target_prefix: target,
+                target_suffix: String::new(),
+                target_has_wildcard: has_wildcard,
+            };
+            // A package at the root with no `src/` has no directory to name: its entry
+            // file is `index`.
+            let entry = if dir.is_empty() { "index" } else { &dir }.to_string();
+            let below = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            [
+                alias(false, name.clone(), entry),
+                alias(true, format!("{name}/"), below),
+            ]
+        })
+        .collect()
+}
+
+fn find_packages(root: &Path, dir: &str, depth: usize, out: &mut Vec<(String, String)>) {
+    let here = root.join(dir);
+    let name = fs::read_to_string(here.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|manifest| Some(manifest["name"].as_str()?.to_string()));
+    let join = |child: &str| {
+        if dir.is_empty() {
+            child.to_string()
+        } else {
+            format!("{dir}/{child}")
+        }
+    };
+    if let Some(name) = name {
+        let sources = if here.join("src").is_dir() {
+            join("src")
+        } else {
+            dir.to_string()
+        };
+        out.push((name, sources));
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&here) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_skipped =
+            name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target");
+        // `file_type` doesn't follow links, so a linked workspace can't loop.
+        if !is_skipped && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            find_packages(root, &join(&name), depth - 1, out);
+        }
+    }
+}
+
 /// Tries every configured alias against a bare specifier, in most-specific-first order,
 /// returning the resolved module path (still needing `module_prefix`) of the first match.
 pub fn resolve_alias(specifier: &str, aliases: &[PathAlias]) -> Option<String> {
