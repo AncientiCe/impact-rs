@@ -28,6 +28,12 @@ use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGra
 /// which uses that evidence first and only falls back to these tiers.
 pub struct Resolver<'g> {
     by_qualified_path: HashMap<&'g str, NodeId>,
+    /// The functions sharing one path but for the `[..]` telling them apart (see
+    /// `without_variant`), by the path they share.
+    variants: HashMap<&'g str, Vec<NodeId>>,
+    /// The parameter type of each function that has others beside it which differ only in
+    /// that (see `SymbolDecl::method`), for `for_argument`.
+    parameters: HashMap<NodeId, &'g str>,
     by_last_two_segments: HashMap<String, Vec<NodeId>>,
     by_short_name: HashMap<&'g str, Vec<Candidate<'g>>>,
     /// Every type and trait, by qualified path — what tells a method from a free function.
@@ -116,6 +122,10 @@ struct Evidence {
 /// What an adapter calls the crate root when a file's path alone doesn't show where the
 /// crate starts (see `Resolver::at_crate_root`).
 const UNKNOWN_CRATE_ROOT: &str = "crate";
+
+/// The module a dependency that isn't part of the project is put under. Nothing is indexed
+/// there.
+const EXTERNAL: &str = "<external>";
 
 /// How many re-exports one name is followed through before giving up. Real chains are a
 /// handful long.
@@ -245,6 +255,8 @@ impl<'g> Resolver<'g> {
         keep: impl Fn(&Node) -> bool,
     ) -> Self {
         let mut by_qualified_path = HashMap::new();
+        let mut variants: HashMap<&str, Vec<NodeId>> = HashMap::new();
+        let mut parameters = HashMap::new();
         let mut by_last_two_segments: HashMap<String, Vec<NodeId>> = HashMap::new();
         let mut by_short_name: HashMap<&str, Vec<Candidate>> = HashMap::new();
         let mut types = HashSet::new();
@@ -293,7 +305,17 @@ impl<'g> Resolver<'g> {
             by_qualified_path.insert(node.qualified_path.as_str(), node.id.clone());
             paths.insert(node.id.clone(), node.qualified_path.as_str());
 
-            let segments: Vec<&str> = node.qualified_path.split("::").collect();
+            let path = match &node.method {
+                Some(_) => without_variant(&node.qualified_path),
+                None => &node.qualified_path,
+            };
+            if path != node.qualified_path {
+                variants.entry(path).or_default().push(node.id.clone());
+            }
+            if let Some(parameter) = node.method.as_ref().and_then(|m| m.signature.as_deref()) {
+                parameters.insert(node.id.clone(), parameter);
+            }
+            let segments: Vec<&str> = path.split("::").collect();
             if segments.len() >= 2 {
                 let last_two = segments[segments.len() - 2..].join("::");
                 by_last_two_segments
@@ -302,7 +324,7 @@ impl<'g> Resolver<'g> {
                     .push(node.id.clone());
             }
 
-            let short_name = segments.last().copied().unwrap_or(&node.qualified_path);
+            let short_name = segments.last().copied().unwrap_or(path);
             by_short_name
                 .entry(short_name)
                 .or_default()
@@ -319,6 +341,8 @@ impl<'g> Resolver<'g> {
 
         Self {
             by_qualified_path,
+            variants,
+            parameters,
             by_last_two_segments,
             by_short_name,
             types,
@@ -336,22 +360,81 @@ impl<'g> Resolver<'g> {
         if let Some(id) = self.by_qualified_path.get(name) {
             return Some((vec![id.clone()], Confidence::Exact));
         }
+        if let Some(ids) = self.variants.get(name) {
+            return Some((ids.clone(), self.name_confidence(ids)));
+        }
         if let Some(ids) = self.by_last_two_segments.get(name) {
+            return Some((ids.clone(), self.name_confidence(ids)));
+        }
+        let matches = self.by_short_name.get(name)?;
+        let ids: Vec<NodeId> = matches.iter().map(|c| c.id.clone()).collect();
+        let confidence = self.name_confidence(&ids);
+        Some((ids, confidence))
+    }
+
+    /// How sure a match by name alone is: `Exact` for one symbol, `Probable` for several
+    /// that are one path's variants, `Heuristic` for unrelated ones.
+    fn name_confidence(&self, ids: &[NodeId]) -> Confidence {
+        let of_one_path = || {
+            ids.first()
+                .and_then(|id| self.variants.get(without_variant(self.path_of(id)?)))
+                .is_some_and(|variants| ids.iter().all(|id| variants.contains(id)))
+        };
+        if ids.len() == 1 {
+            Confidence::Exact
+        } else if of_one_path() {
+            Confidence::Probable
+        } else {
+            Confidence::Heuristic
+        }
+    }
+
+    /// Every symbol at exactly `path`: the one, or each of its variants.
+    fn at_path(&self, path: &str) -> Vec<NodeId> {
+        match self.by_qualified_path.get(path) {
+            Some(id) => vec![id.clone()],
+            None => self.variants.get(path).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Which of `ids` a call passing an `argument` of a known type (`None` when the call
+    /// doesn't say) runs, and how sure that is.
+    ///
+    /// Only functions that take one of several types depending on the `impl` state a
+    /// parameter. A call whose argument matches none of them may still convert on the way
+    /// in, or reach an `impl` that couldn't be read, so it stays tied to them, less surely.
+    fn for_argument(&self, ids: Vec<NodeId>, argument: Option<&str>) -> (Vec<NodeId>, Confidence) {
+        let graded = |ids: Vec<NodeId>| {
             let confidence = if ids.len() == 1 {
                 Confidence::Exact
             } else {
-                Confidence::Heuristic
+                Confidence::Probable
             };
-            return Some((ids.clone(), confidence));
+            (ids, confidence)
+        };
+        let Some(argument) = argument else {
+            return graded(ids);
+        };
+        let parameter = |id: &NodeId| self.parameters.get(id).copied();
+        let pick = |wanted: &dyn Fn(Option<&str>) -> bool| -> Vec<NodeId> {
+            ids.iter()
+                .filter(|id| wanted(parameter(id)))
+                .cloned()
+                .collect()
+        };
+        // `Items::new()` says `Items` without saying what of.
+        let taking_it =
+            pick(&|p| p.is_some_and(|p| p == argument || p.split('<').next() == Some(argument)));
+        if !taking_it.is_empty() {
+            return graded(taking_it);
         }
-        self.by_short_name.get(name).map(|matches| {
-            let confidence = if matches.len() == 1 {
-                Confidence::Exact
-            } else {
-                Confidence::Heuristic
-            };
-            (matches.iter().map(|c| c.id.clone()).collect(), confidence)
-        })
+        // `&String` where a `&str` is wanted: a reference converts to another one.
+        let may_take_it =
+            pick(&|p| p.is_none_or(|p| p.starts_with('&') && argument.starts_with('&')));
+        if !may_take_it.is_empty() {
+            return graded(may_take_it);
+        }
+        (ids, Confidence::Probable)
     }
 
     /// Resolves one call site, using whatever the adapter could work out about it (see
@@ -424,23 +507,17 @@ impl<'g> Resolver<'g> {
             _ => None,
         };
         let module = rooted.as_deref().unwrap_or(module);
-        let (name, free_only) = match r.to_name.strip_prefix("::") {
+        let (to_name, argument) = split_argument(&r.to_name);
+        let (name, free_only) = match to_name.strip_prefix("::") {
             Some(name) => (name, true),
-            None => (r.to_name.as_str(), false),
+            None => (to_name, false),
         };
         // An empty module is the project root as its own scope, which carries no more
         // information than the name itself — resolve it structurally.
         if module.is_empty() && !name.contains("::") {
             return self.resolve(name);
         }
-        let graded = |ids: Vec<NodeId>| {
-            let confidence = if ids.len() == 1 {
-                Confidence::Exact
-            } else {
-                Confidence::Probable
-            };
-            Some((ids, confidence))
-        };
+        let graded = |ids: Vec<NodeId>| Some(self.for_argument(ids, argument));
         let from = r.from_qualified_path.as_str();
         let ids = self.under_module(from, module, name);
         if free_only {
@@ -499,7 +576,7 @@ impl<'g> Resolver<'g> {
     /// tell where the crate starts: the nearest directory above it that holds the name.
     fn at_crate_root(&self, r: &RefDecl, rest: &str) -> Option<String> {
         let from = r.from_qualified_path.as_str();
-        let name = r.to_name.trim_start_matches("::");
+        let name = split_argument(&r.to_name).0.trim_start_matches("::");
         let head = name.split("::").next().unwrap_or(name);
         let segments: Vec<&str> = from.split("::").collect();
         (0..segments.len())
@@ -570,17 +647,16 @@ impl<'g> Resolver<'g> {
             };
             for (name, target) in bases {
                 for base in self.base_ids(path, name, target) {
-                    let declared = self.path_of(&base).and_then(|p| {
-                        self.by_qualified_path
-                            .get(format!("{p}::{member}").as_str())
-                    });
-                    match declared {
-                        Some(id) if !found.contains(id) => found.push(id.clone()),
-                        Some(_) => {}
-                        None => {
-                            if seen.insert(base.clone()) {
-                                stack.push(base);
-                            }
+                    let declared = self
+                        .path_of(&base)
+                        .map(|p| self.at_path(&format!("{p}::{member}")))
+                        .unwrap_or_default();
+                    if declared.is_empty() && seen.insert(base.clone()) {
+                        stack.push(base);
+                    }
+                    for id in declared {
+                        if !found.contains(&id) {
+                            found.push(id);
                         }
                     }
                 }
@@ -660,11 +736,9 @@ impl<'g> Resolver<'g> {
                 if !seen.insert(subtype.clone()) {
                     continue;
                 }
-                let own = self.path_of(subtype).and_then(|path| {
-                    self.by_qualified_path
-                        .get(format!("{path}::{member}").as_str())
-                });
-                found.extend(own.cloned());
+                if let Some(path) = self.path_of(subtype) {
+                    found.extend(self.at_path(&format!("{path}::{member}")));
+                }
                 stack.push(subtype.clone());
             }
         }
@@ -761,11 +835,14 @@ impl<'g> Resolver<'g> {
         // The file the module names comes first: what it declares, then what it passes
         // through. Only then does the module count as a directory, holding whatever sits
         // anywhere below it.
-        let declared = |path: String| self.by_qualified_path.get(path.as_str()).cloned();
-        if let Some(id) = declared(format!("{module}::{name}"))
-            .or_else(|| declared(format!("{module}::index::{name}")))
-        {
-            return vec![id];
+        for path in [
+            format!("{module}::{name}"),
+            format!("{module}::index::{name}"),
+        ] {
+            let ids = self.at_path(&path);
+            if !ids.is_empty() {
+                return ids;
+            }
         }
         if self.evidence.reexports.has_barrel(module) {
             let ids = self.in_module_via_reexports(module, name, seen);
@@ -982,6 +1059,26 @@ impl<'g> Resolver<'g> {
     }
 }
 
+/// A function's path without the `[..]` an adapter ends it with when other functions have
+/// the same one: `Body::from` for `Body::from[From<String>]`. Only for a symbol with a
+/// `SymbolDecl::method`: brackets elsewhere (`it('takes string[]')`) are part of the name.
+fn without_variant(path: &str) -> &str {
+    let name = path.rfind("::").map_or(0, |at| at + 2);
+    match path[name..].find('[') {
+        Some(at) if at > 0 && path.ends_with(']') => &path[..name + at],
+        _ => path,
+    }
+}
+
+/// Splits a call's name from the type of its one argument, when the adapter gave it:
+/// `Body::from(&str)` (see `RefDecl::to_name`).
+fn split_argument(name: &str) -> (&str, Option<&str>) {
+    match name.strip_suffix(')').and_then(|n| n.split_once('(')) {
+        Some((name, argument)) => (name, Some(argument)),
+        None => (name, None),
+    }
+}
+
 /// Whether the file at `barrel` is the one an import of `module` loads: the module's own
 /// file, or the `index` file of the directory it names.
 fn is_barrel_of(barrel: &[String], module: &[&str]) -> bool {
@@ -1096,7 +1193,9 @@ impl<'p> Packages<'p> {
     /// indexed, when `r` names one this package can see by its import name — or `r`
     /// unchanged. `use wire_protocol::codec::X` gives `Module("wire_protocol::codec")`,
     /// which says nothing about the `crates::wire-protocol::src::codec` its symbols
-    /// actually live under; the manifest does.
+    /// actually live under; the manifest does. An import of a dependency from outside the
+    /// project goes under `EXTERNAL`, so that a module here of the same name isn't taken
+    /// for it.
     fn rewrite(&self, package: usize, r: &RefDecl) -> Option<RefDecl> {
         let module = match &r.to_target {
             RefTarget::Module(m) | RefTarget::ModuleDefault(m) => m,
@@ -1114,20 +1213,24 @@ impl<'p> Packages<'p> {
             return None;
         }
         let target = if own.import_name == first {
-            own
+            Some(own)
         } else {
             let dependency = own.dependencies.iter().find(|d| d.import_name == first)?;
             self.packages
                 .iter()
                 .find(|(l, p)| *l == language && p.name == dependency.package)
-                .map(|(_, p)| *p)?
+                .map(|(_, p)| *p)
         };
-        let rewritten = match rest {
-            Some(rest) if !target.module_root.is_empty() => {
+        let rewritten = match (target, rest) {
+            // Without a root to tell this package's own modules by, `cookie` can be one of
+            // them as well as the dependency.
+            (None, _) if own.module_root.is_empty() => return None,
+            (None, _) => format!("{EXTERNAL}::{module}"),
+            (Some(target), Some(rest)) if !target.module_root.is_empty() => {
                 format!("{}::{rest}", target.module_root)
             }
-            Some(rest) => rest.to_string(),
-            None => target.module_root.clone(),
+            (Some(_), Some(rest)) => rest.to_string(),
+            (Some(target), None) => target.module_root.clone(),
         };
         let to_target = match r.to_target {
             RefTarget::ModuleDefault(_) => RefTarget::ModuleDefault(rewritten),

@@ -379,3 +379,116 @@ fn diff_context_lines_are_not_changes() {
     assert_eq!(report["direct"], serde_json::json!([]));
     assert_eq!(report["indirect"], serde_json::json!([]));
 }
+
+/// axum's `Body` implements `From` once by hand and seven more times through a macro.
+/// Every `Body::from(..)` was reported as an `Exact` caller of the one written by hand.
+#[test]
+fn rust_impls_written_in_a_macro_are_told_from_the_one_beside_it() {
+    let project = Project::index("rust_trait_impls");
+    assert_eq!(
+        project.direct("body::Body::from[From<()>]"),
+        exact(&["callers::unit_body"])
+    );
+    assert_eq!(
+        project.direct("body::Body::from[body_from_impl!]"),
+        exact(&["callers::formatted_body", "callers::text_body"])
+    );
+}
+
+#[test]
+fn rust_from_impls_are_told_apart_by_the_argument() {
+    let project = Project::index("rust_trait_impls");
+    let probable = |path: &str| (path.to_string(), "Probable".to_string());
+    assert_eq!(
+        project.direct("amount::Amount::from[From<Cents>]"),
+        [
+            exact(&[
+                "callers::amount_from_local",
+                "callers::amount_from_parameter"
+            ]),
+            vec![probable("callers::amount_from_unknown")],
+        ]
+        .concat()
+    );
+    assert_eq!(
+        project.direct("amount::Amount::from[From<&str>]"),
+        [
+            exact(&["callers::amount_from_literal"]),
+            vec![probable("callers::amount_from_unknown")],
+        ]
+        .concat()
+    );
+}
+
+/// Without a second `impl` the argument decides nothing: a `&String` still reaches the
+/// only `From<&str>` there is.
+#[test]
+fn rust_only_from_impl_takes_every_caller() {
+    let project = Project::index("rust_trait_impls");
+    assert_eq!(
+        project.direct("amount::Label::from"),
+        exact(&[
+            "callers::label_from_borrowed",
+            "callers::label_from_unknown"
+        ])
+    );
+}
+
+/// The plain path stands for all of them, so a change described without saying which one
+/// still finds every caller.
+#[test]
+fn rust_path_without_the_trait_means_every_impl() {
+    let project = Project::index("rust_trait_impls");
+    let found = project.direct("Amount::from");
+    for caller in [
+        "callers::amount_from_literal",
+        "callers::amount_from_local",
+        "callers::amount_from_parameter",
+        "callers::amount_from_unknown",
+    ] {
+        assert!(has(&found, caller).is_some(), "{caller} is in {found:?}");
+    }
+}
+
+#[test]
+fn rust_same_named_methods_of_two_traits_keep_their_own_calls() {
+    let project = Project::index("rust_trait_impls");
+    assert_eq!(
+        project.direct("amount::rounded"),
+        exact(&["Amount::fmt[Display]"])
+    );
+    assert_eq!(
+        project.direct("amount::raw"),
+        exact(&["Amount::fmt[Debug]"])
+    );
+    assert_eq!(
+        project.direct("amount::whole"),
+        exact(&["Amount::from[From<Cents>]"])
+    );
+}
+
+/// `cookie::CookieJar` in axum-extra's own `cookie` module is the `cookie` crate's, which
+/// `Cargo.toml` says, not the `CookieJar` declared beside it.
+#[test]
+fn rust_dependency_is_not_a_module_of_the_same_name() {
+    let project = Project::index("rust_same_named_crate");
+    let found = project.direct("webby::src::cookie::CookieJar::new");
+    assert_eq!(has(&found, "cookie::wrapped").as_deref(), Some("Exact"));
+    assert_eq!(has(&found, "cookie::parse").as_deref(), Some("Heuristic"));
+}
+
+/// A local built through a path (`cookie::CookieJar::new()`) is of the type at that path.
+#[test]
+fn rust_local_keeps_the_path_of_the_type_it_was_built_from() {
+    let project = Project::index("rust_same_named_crate");
+    let found = project.direct("webby::src::cookie::CookieJar::named");
+    assert_eq!(has(&found, "cookie::parse").as_deref(), Some("Heuristic"));
+}
+
+/// Only Rust's functions end in brackets that aren't part of their name. A test titled
+/// `string[]` is no `string`.
+#[test]
+fn ts_test_title_ending_in_brackets_is_no_function_of_that_name() {
+    let project = Project::index("ts_bracket_titles");
+    assert_eq!(project.direct("options::string[]"), vec![]);
+}

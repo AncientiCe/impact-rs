@@ -11,6 +11,16 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ### Fixed
 
+- Rust: functions of one name on one type are no longer merged into one. A type's
+  `From<String>` and `From<&str>`, or its `Display` and `Debug`, are now separate symbols,
+  shown as `Body::from[From<String>]`. A call goes to the one that takes its argument's type
+  when the code states it, and to all of them as `probable` when it doesn't. `Body::from` in
+  `--change` still means all of them.
+- Rust: functions in an `impl` that a `macro_rules!` writes for a named type
+  (`impl From<$ty> for Body`) are indexed. Calls to them went to the hand-written `impl`
+  beside it as `exact`.
+- Rust: a dependency from outside the project (`cookie::CookieJar`) is no longer
+  taken for a module of the project with the same name.
 - The GitHub Action works on Windows runners. It needed `unzip`, which they don't have.
 
 ## [0.13.0] - 2026-12-23

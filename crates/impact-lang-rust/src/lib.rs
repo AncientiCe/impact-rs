@@ -4,8 +4,8 @@ use std::path::Path;
 
 use impact_core::{
     Bindings, ContractKind, ContractRef, ContractRole, DetectorConfig, EdgeKind, EventStrategy,
-    FileAst, FileScope, LanguageAdapter, NodeKind, PackageDecl, PackageDependency, RefDecl,
-    RefTarget, SymbolDecl, MODULE_SCOPE,
+    FileAst, FileScope, LanguageAdapter, MethodShape, NodeKind, PackageDecl, PackageDependency,
+    RefDecl, RefTarget, SymbolDecl, MODULE_SCOPE,
 };
 use tree_sitter::Node;
 
@@ -61,14 +61,22 @@ impl LanguageAdapter for RustAdapter {
 
     fn extract_symbols(&self, ast: &FileAst) -> Vec<SymbolDecl> {
         let prefix = module_prefix(&ast.path);
+        let source = ast.source.as_bytes();
+        let methods = Methods::collect(ast.tree.root_node(), source, &prefix);
         let mut out = Vec::new();
         walk(
             ast.tree.root_node(),
-            ast.source.as_bytes(),
+            source,
             &prefix,
             &self.config,
+            &methods,
             &mut out,
         );
+        for method in &methods.all {
+            if method.body.is_some() {
+                push_method(&mut out, method, methods.path(method), false);
+            }
+        }
         out
     }
 
@@ -79,31 +87,41 @@ impl LanguageAdapter for RustAdapter {
         let scope = build_scope(ast.tree.root_node(), source, &prefix, &crate_root);
         let field_types = collect_field_types(ast.tree.root_node(), source);
         let mut bindings = Bindings::default();
+        let mut value_types = Bindings::default();
         let root = ast.tree.root_node();
-        collect_bindings(root, source, &root.byte_range(), &mut bindings);
-        let mut impl_methods = HashMap::new();
-        collect_impl_methods(root, source, &prefix, &mut impl_methods);
-        let mut out = module_reexports(root, source, &prefix, &crate_root);
-        collect_refs(
-            ast.tree.root_node(),
+        collect_bindings(
+            root,
             source,
-            &prefix,
-            None,
-            &FileContext {
-                scope,
-                crate_root,
-                field_types,
-                bindings,
-                impl_methods,
-            },
-            &mut out,
+            &root.byte_range(),
+            &mut bindings,
+            &mut value_types,
         );
+        let methods = Methods::collect(root, source, &prefix);
+        let mut impl_methods = HashMap::new();
+        collect_impl_methods(root, source, &prefix, &methods, &mut impl_methods);
+        let mut out = module_reexports(root, source, &prefix, &crate_root);
+        let ctx = FileContext {
+            scope,
+            crate_root,
+            field_types,
+            bindings,
+            value_types,
+            methods,
+            impl_methods,
+        };
+        collect_refs(root, source, &prefix, None, &ctx, &mut out);
+        for method in &ctx.methods.all {
+            if let Some(body) = method.body {
+                scan_macro_calls(body, source, ctx.methods.path(method), &ctx, &mut out);
+            }
+        }
         out
     }
 
     fn extract_contract_refs(&self, ast: &FileAst) -> Vec<ContractRef> {
         let prefix = module_prefix(&ast.path);
         let source = ast.source.as_bytes();
+        let methods = Methods::collect(ast.tree.root_node(), source, &prefix);
         let mut free_fns = HashSet::new();
         collect_free_fns(ast.tree.root_node(), source, &prefix, &mut free_fns);
         let mut out = Vec::new();
@@ -115,6 +133,7 @@ impl LanguageAdapter for RustAdapter {
             &ContractScope {
                 config: &self.config,
                 free_fns: &free_fns,
+                methods: &methods,
             },
             &mut out,
         );
@@ -258,6 +277,341 @@ fn impl_type_name<'a>(impl_item: Node, source: &'a [u8]) -> Option<&'a str> {
     }
 }
 
+/// A function in an `impl` block.
+struct Method<'t> {
+    /// The path its type and name give it, which other functions here may share.
+    base: String,
+    /// What tells it from those: the trait it implements (`From<String>`), the type as the
+    /// `impl` writes it (`Wrapper<u8>`), or the macro the `impl` is written in (`from_impl!`).
+    label: String,
+    type_name: &'t str,
+    /// The type of its one parameter, when the trait it implements has type arguments and
+    /// so can be implemented once for each.
+    parameter: Option<String>,
+    node: Node<'t>,
+    end_line: usize,
+    /// The tokens of its body, for one inside a macro.
+    body: Option<Node<'t>>,
+}
+
+/// The functions of a file's `impl` blocks, by where each one starts.
+///
+/// Rust lets one type have many functions of one name, each from another trait
+/// (`Display::fmt`, `Debug::fmt`) or another version of the same one (`From<String>`,
+/// `From<&str>`). Those get their label added to their path, as `Body::from[From<String>]`.
+struct Methods<'t> {
+    all: Vec<Method<'t>>,
+    by_start: HashMap<usize, usize>,
+    paths: Vec<String>,
+}
+
+impl<'t> Methods<'t> {
+    fn collect(root: Node<'t>, source: &'t [u8], prefix: &str) -> Self {
+        let mut all = Vec::new();
+        collect_methods(root, source, prefix, &mut all);
+        let mut labels: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for method in &all {
+            labels
+                .entry(&method.base)
+                .or_default()
+                .insert(&method.label);
+        }
+        let paths = all
+            .iter()
+            .map(|m| {
+                let alone = labels.get(m.base.as_str()).is_none_or(|l| l.len() == 1);
+                if alone {
+                    m.base.clone()
+                } else {
+                    format!("{}[{}]", m.base, m.label)
+                }
+            })
+            .collect();
+        let by_start = all
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.node.start_byte(), i))
+            .collect();
+        Self {
+            all,
+            by_start,
+            paths,
+        }
+    }
+
+    fn at(&self, function: Node) -> Option<&Method<'t>> {
+        self.all.get(*self.by_start.get(&function.start_byte())?)
+    }
+
+    fn path<'a>(&'a self, method: &'a Method) -> &'a str {
+        self.by_start
+            .get(&method.node.start_byte())
+            .and_then(|i| self.paths.get(*i))
+            .unwrap_or(&method.base)
+    }
+
+    /// The path of `function`, which is `name` under `prefix` unless it is one of these.
+    fn path_of(&self, function: Node, prefix: &str, name: &str) -> String {
+        match self.at(function) {
+            Some(method) => self.path(method).to_string(),
+            None => join_path(prefix, name),
+        }
+    }
+}
+
+fn collect_methods<'t>(node: Node<'t>, source: &'t [u8], prefix: &str, out: &mut Vec<Method<'t>>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "impl_item" => collect_impl(child, source, prefix, out),
+            "mod_item" => {
+                if let (Some(name), Some(body)) = (
+                    field_text(child, "name", source),
+                    child.child_by_field_name("body"),
+                ) {
+                    collect_methods(body, source, &join_path(prefix, name), out);
+                }
+            }
+            "macro_definition" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    collect_macro_impls(child, source, prefix, name, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_impl<'t>(item: Node<'t>, source: &'t [u8], prefix: &str, out: &mut Vec<Method<'t>>) {
+    let (Some(type_name), Some(type_node), Some(body)) = (
+        impl_type_name(item, source),
+        item.child_by_field_name("type"),
+        item.child_by_field_name("body"),
+    ) else {
+        return;
+    };
+    let implemented = item.child_by_field_name("trait");
+    let label = implemented.unwrap_or(type_node).utf8_text(source);
+    let label = normalized_type(label.unwrap_or(type_name));
+    let has_versions = implemented.is_some_and(|t| t.kind() == "generic_type");
+    let mut cursor = body.walk();
+    for function in body.children(&mut cursor) {
+        if function.kind() != "function_item" {
+            continue;
+        }
+        let Some(name) = field_text(function, "name", source) else {
+            continue;
+        };
+        let parameter = function
+            .child_by_field_name("parameters")
+            .filter(|parameters| has_versions && parameters.named_child_count() == 1)
+            .and_then(|parameters| parameters.named_child(0)?.child_by_field_name("type"))
+            .and_then(|declared| concrete_type(declared, source));
+        out.push(Method {
+            base: join_path(&join_path(prefix, type_name), name),
+            label: label.clone(),
+            type_name,
+            parameter,
+            node: function,
+            end_line: function.end_position().row + 1,
+            body: None,
+        });
+    }
+}
+
+/// Finds the `impl` blocks a `macro_rules!` holds for a type it names outright
+/// (`impl From<$ty> for Body { .. }`). A macro's body is flat tokens rather than items, so
+/// they are read off those: `impl`, the last `for` before the block, a type, the block.
+fn collect_macro_impls<'t>(
+    node: Node<'t>,
+    source: &'t [u8],
+    prefix: &str,
+    macro_name: &str,
+    out: &mut Vec<Method<'t>>,
+) {
+    let mut cursor = node.walk();
+    let tokens: Vec<Node<'t>> = node.children(&mut cursor).collect();
+    let text = |at: usize| tokens.get(at).and_then(|t| t.utf8_text(source).ok());
+    for (at, token) in tokens.iter().enumerate() {
+        collect_macro_impls(*token, source, prefix, macro_name, out);
+        if token.kind() != "impl" {
+            continue;
+        }
+        let Some(block) = (at..tokens.len()).find(|i| is_block(tokens[*i])) else {
+            continue;
+        };
+        // `for<'a> Fn(&'a str)` is a bound, not what the `impl` is for.
+        let Some(mut named) = (at..block)
+            .rev()
+            .find(|i| tokens[*i].kind() == "for" && text(i + 1) != Some("<"))
+            .map(|i| i + 1)
+        else {
+            continue;
+        };
+        while text(named + 1) == Some("::") {
+            named += 2;
+        }
+        let Some(type_name) = text(named).filter(|_| tokens[named].kind() == "identifier") else {
+            continue;
+        };
+        collect_macro_methods(tokens[block], source, |name, node, body| Method {
+            base: join_path(&join_path(prefix, type_name), name),
+            label: format!("{macro_name}!"),
+            type_name,
+            parameter: None,
+            node,
+            end_line: body.end_position().row + 1,
+            body: Some(body),
+        })
+        .into_iter()
+        .for_each(|method| out.push(method));
+    }
+}
+
+/// Each `fn name(..) { .. }` among the tokens of an `impl` block, from its `fn` to its body.
+fn collect_macro_methods<'t>(
+    block: Node<'t>,
+    source: &'t [u8],
+    method: impl Fn(&'t str, Node<'t>, Node<'t>) -> Method<'t>,
+) -> Vec<Method<'t>> {
+    let mut cursor = block.walk();
+    let tokens: Vec<Node<'t>> = block.children(&mut cursor).collect();
+    let starts = (0..tokens.len()).filter(|i| tokens[*i].kind() == "fn");
+    starts
+        .filter_map(|at| {
+            let name = tokens.get(at + 1).filter(|t| t.kind() == "identifier")?;
+            let body = tokens[at..].iter().find(|t| is_block(**t))?;
+            Some(method(name.utf8_text(source).ok()?, tokens[at], *body))
+        })
+        .collect()
+}
+
+/// Whether a macro token is a `{ .. }` group.
+fn is_block(token: Node) -> bool {
+    token.kind() == "token_tree" && token.child(0).is_some_and(|c| c.kind() == "{")
+}
+
+fn push_method(out: &mut Vec<SymbolDecl>, method: &Method, path: &str, is_test: bool) {
+    out.push(SymbolDecl {
+        kind: NodeKind::Function,
+        qualified_path: path.to_string(),
+        line: method.node.start_position().row + 1,
+        end_line: method.end_line,
+        is_test,
+        is_generated: false,
+        is_default_export: false,
+        is_abstract: false,
+        method: Some(MethodShape {
+            owner: method.type_name.to_string(),
+            signature: method.parameter.clone(),
+        }),
+    });
+}
+
+/// A type as written, without what two spellings of it can differ in: spaces, lifetimes and
+/// the path in front of a name. `&'static str` is `&str`, `std::borrow::Cow<'a, str>` is
+/// `Cow<str>`. Holds no space and no `::`, so it can stand inside a symbol's path.
+fn normalized_type(text: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        if is_word(first) {
+            let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+            // `dyn Error`
+            if out.ends_with(is_word) {
+                out.push('_');
+            }
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if first == '\'' {
+            rest = rest[1..].trim_start_matches(is_word);
+        } else if let Some(after) = rest.strip_prefix("::") {
+            out.truncate(out.trim_end_matches(is_word).len());
+            rest = after;
+        } else {
+            if !(first == ',' && out.ends_with('<')) {
+                out.push(first);
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+        rest = rest.trim_start();
+    }
+    out.replace("<>", "")
+}
+
+/// `normalized_type` of a type that names one: not `impl Trait`, `Self`, or a generic
+/// parameter of the function or `impl` around it.
+fn concrete_type(declared: Node, source: &[u8]) -> Option<String> {
+    let text = normalized_type(declared.utf8_text(source).ok()?);
+    let words: HashSet<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    if ["Self", "impl", "_", "$"].iter().any(|w| words.contains(w)) || text.contains("impl_") {
+        return None;
+    }
+    let mut around = declared.parent();
+    while let Some(node) = around {
+        if let Some(parameters) = node.child_by_field_name("type_parameters") {
+            let mut cursor = parameters.walk();
+            let is_generic = parameters
+                .named_children(&mut cursor)
+                .filter_map(|p| field_text(p, "name", source))
+                .any(|name| words.contains(name));
+            if is_generic {
+                return None;
+            }
+        }
+        around = node.parent();
+    }
+    Some(text)
+}
+
+/// The type of a value handed to a call, when the code states it: a literal, a constructed
+/// value, or a local whose own type is known (`locals`).
+fn argument_type(value: Node, source: &[u8], locals: &Bindings) -> Option<String> {
+    match value.kind() {
+        "string_literal" | "raw_string_literal" => {
+            let is_bytes = value.utf8_text(source).ok()?.starts_with('b');
+            (!is_bytes).then(|| "&str".to_string())
+        }
+        "unit_expression" => Some("()".to_string()),
+        "macro_invocation" => {
+            (field_text(value, "macro", source)? == "format").then(|| "String".to_string())
+        }
+        "reference_expression" => {
+            let of = argument_type(value.child_by_field_name("value")?, source, locals)?;
+            Some(format!("&{of}"))
+        }
+        "identifier" => {
+            let name = value.utf8_text(source).ok()?;
+            locals.get(name, value.start_byte())??.to_string().into()
+        }
+        "call_expression" => {
+            let function = value.child_by_field_name("function")?;
+            let name = match function.kind() {
+                "field_expression" => {
+                    let method = field_text(function, "field", source)?;
+                    return (method == "to_string").then(|| "String".to_string());
+                }
+                // `Cents(5)`
+                "identifier" => function.utf8_text(source).ok()?,
+                _ => expression_type_name(value, source)?,
+            };
+            stated_type(name)
+        }
+        "struct_expression" => stated_type(expression_type_name(value, source)?),
+        _ => None,
+    }
+}
+
+/// A type known only by the name in front of a construction. The standard library's are
+/// mostly generic (`Vec::new()`) or built into something else (`Some(5)`, `Path::new`).
+fn stated_type(name: &str) -> Option<String> {
+    let is_plain = name == "String" || !STD_TYPES.contains(&name);
+    (is_plain && starts_uppercase(name) && name != "Self").then(|| name.to_string())
+}
+
 fn push(
     out: &mut Vec<SymbolDecl>,
     kind: NodeKind,
@@ -373,6 +727,7 @@ fn walk(
     source: &[u8],
     prefix: &str,
     config: &DetectorConfig,
+    methods: &Methods,
     out: &mut Vec<SymbolDecl>,
 ) {
     let mut cursor = node.walk();
@@ -381,7 +736,10 @@ fn walk(
             "function_item" => {
                 if let Some(name) = field_text(child, "name", source) {
                     let is_test = has_test_attribute(child, source);
-                    push(out, NodeKind::Function, prefix, name, child, is_test);
+                    match methods.at(child) {
+                        Some(method) => push_method(out, method, methods.path(method), is_test),
+                        None => push(out, NodeKind::Function, prefix, name, child, is_test),
+                    }
                 }
             }
             "struct_item" => {
@@ -428,7 +786,7 @@ fn walk(
                     child.child_by_field_name("body"),
                 ) {
                     let new_prefix = join_path(prefix, type_name);
-                    walk(body, source, &new_prefix, config, out);
+                    walk(body, source, &new_prefix, config, methods, out);
                 }
             }
             "mod_item" => {
@@ -437,7 +795,7 @@ fn walk(
                     child.child_by_field_name("body"),
                 ) {
                     let new_prefix = join_path(prefix, name);
-                    walk(body, source, &new_prefix, config, out);
+                    walk(body, source, &new_prefix, config, methods, out);
                 }
             }
             _ => {}
@@ -471,7 +829,7 @@ fn last_identifier_text<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
 /// Everything one file says about itself that a call site in it can be resolved against:
 /// its imports and own declarations (`FileScope`), plus the declared type of each struct
 /// field, which is what makes `self.service.charge()` resolvable rather than a guess.
-struct FileContext {
+struct FileContext<'t> {
     scope: FileScope,
     /// What `crate::` means in this file — see `crate_root`.
     crate_root: String,
@@ -480,6 +838,10 @@ struct FileContext {
     field_types: HashMap<String, Vec<String>>,
     /// What each `let` and parameter holds, as the type's path segments joined by `::`.
     bindings: Bindings,
+    /// The same, with the whole type as `normalized_type` writes it: `&str`, `Vec<u8>`.
+    value_types: Bindings,
+    /// The functions of this file's `impl` blocks.
+    methods: Methods<'t>,
     /// Each method declared in an `impl` block here, by qualified path, mapped to the
     /// impl's type — what `self` is inside that method.
     impl_methods: HashMap<String, String>,
@@ -491,8 +853,12 @@ fn collect_impl_methods(
     node: Node,
     source: &[u8],
     prefix: &str,
+    methods: &Methods,
     impl_methods: &mut HashMap<String, String>,
 ) {
+    for method in methods.all.iter().filter(|m| m.body.is_some()) {
+        impl_methods.insert(methods.path(method).into(), method.type_name.into());
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -508,10 +874,11 @@ fn collect_impl_methods(
                             continue;
                         }
                         if let Some(name) = field_text(item, "name", source) {
-                            impl_methods.insert(join_path(&impl_prefix, name), type_name.into());
+                            let path = methods.path_of(item, &impl_prefix, name);
+                            impl_methods.insert(path, type_name.into());
                         }
                     }
-                    collect_impl_methods(body, source, &impl_prefix, impl_methods);
+                    collect_impl_methods(body, source, &impl_prefix, methods, impl_methods);
                 }
             }
             "mod_item" => {
@@ -519,10 +886,11 @@ fn collect_impl_methods(
                     field_text(child, "name", source),
                     child.child_by_field_name("body"),
                 ) {
-                    collect_impl_methods(body, source, &join_path(prefix, name), impl_methods);
+                    let inner = join_path(prefix, name);
+                    collect_impl_methods(body, source, &inner, methods, impl_methods);
                 }
             }
-            _ => collect_impl_methods(child, source, prefix, impl_methods),
+            _ => collect_impl_methods(child, source, prefix, methods, impl_methods),
         }
     }
 }
@@ -540,7 +908,8 @@ fn own_member(name: &str, from: &str, ctx: &FileContext) -> Option<(String, RefT
     let here = ctx
         .impl_methods
         .keys()
-        .any(|path| *path == member || path.ends_with(&suffix));
+        .map(|path| path.split_once('[').map_or(path.as_str(), |(path, _)| path))
+        .any(|path| path == member || path.ends_with(&suffix));
     let module = if here {
         ctx.scope.module()
     } else {
@@ -950,12 +1319,21 @@ fn collect_field_types_inner(
 /// covers how a receiver acquires its type in most Rust call sites without doing type
 /// inference — anything less obvious is recorded as unknown, and its method calls stay
 /// `Opaque`.
-fn collect_bindings(node: Node, source: &[u8], scope: &Range<usize>, out: &mut Bindings) {
+///
+/// `values` gets the same names with their whole types, for telling apart what a call may
+/// be given (see `argument_type`).
+fn collect_bindings(
+    node: Node,
+    source: &[u8],
+    scope: &Range<usize>,
+    out: &mut Bindings,
+    values: &mut Bindings,
+) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
             "function_item" => {
-                collect_bindings(child, source, &child.byte_range(), out);
+                collect_bindings(child, source, &child.byte_range(), out, values);
                 continue;
             }
             "parameter" | "let_declaration" => {
@@ -969,14 +1347,25 @@ fn collect_bindings(node: Node, source: &[u8], scope: &Range<usize>, out: &mut B
                         .map(|segments| segments.join("::"))
                         .or_else(|| {
                             let value = child.child_by_field_name("value")?;
-                            expression_type_name(value, source).map(str::to_string)
+                            let name = expression_type_name(value, source)?;
+                            Some(match constructed_in(value, source) {
+                                Some(module) => format!("{module}::{name}"),
+                                None => name.to_string(),
+                            })
                         });
                     out.add(name, scope.clone(), child.start_byte(), declared);
+                    let whole = match child.child_by_field_name("type") {
+                        Some(declared) => concrete_type(declared, source),
+                        None => child
+                            .child_by_field_name("value")
+                            .and_then(|value| argument_type(value, source, values)),
+                    };
+                    values.add(name, scope.clone(), child.start_byte(), whole);
                 }
             }
             _ => {}
         }
-        collect_bindings(child, source, scope, out);
+        collect_bindings(child, source, scope, out, values);
     }
 }
 
@@ -1027,6 +1416,26 @@ fn expression_type_name<'a>(value: Node, source: &'a [u8]) -> Option<&'a str> {
             .filter(|text| starts_uppercase(text)),
         _ => None,
     }
+}
+
+/// The module a construction names its type through: `cookie` for
+/// `cookie::CookieJar::new()`.
+fn constructed_in(value: Node, source: &[u8]) -> Option<String> {
+    let mut segments = Vec::new();
+    match value.kind() {
+        "call_expression" => {
+            let function = value.child_by_field_name("function")?;
+            path_segments(function.child_by_field_name("path")?, source, &mut segments);
+        }
+        "struct_expression" => {
+            path_segments(value.child_by_field_name("name")?, source, &mut segments);
+        }
+        _ => {}
+    }
+    segments.pop();
+    // `Shape::Circle { .. }` is a variant of a type, not a type in a module.
+    let is_module = segments.last().is_some_and(|last| !starts_uppercase(last));
+    is_module.then(|| segments.join("::"))
 }
 
 fn starts_uppercase(text: &str) -> bool {
@@ -1611,8 +2020,8 @@ fn collect_refs(
                 if let Some(name) = field_text(child, "name", source) {
                     // A function inside a function is no symbol of its own (see `walk`): what
                     // it calls, the function around it depends on.
-                    let qualified =
-                        current_fn.map_or_else(|| join_path(prefix, name), str::to_string);
+                    let qualified = current_fn
+                        .map_or_else(|| ctx.methods.path_of(child, prefix, name), str::to_string);
                     for signature in ["parameters", "return_type"] {
                         if let Some(types) = child.child_by_field_name(signature) {
                             emit_type_refs(types, source, &qualified, ctx, out);
@@ -1627,7 +2036,19 @@ fn collect_refs(
                 if let (Some(from), Some(func)) =
                     (current_fn, child.child_by_field_name("function"))
                 {
-                    if let Some((to_name, to_target)) = callee_ref(func, from, source, ctx) {
+                    if let Some((mut to_name, to_target)) = callee_ref(func, from, source, ctx) {
+                        // `Body::from(text)`: which `From` this is, the argument says.
+                        let is_associated = func.kind() == "scoped_identifier"
+                            && matches!(to_target, RefTarget::Module(_))
+                            && !to_name.starts_with("::");
+                        if let Some(argument) = child
+                            .child_by_field_name("arguments")
+                            .filter(|arguments| is_associated && arguments.named_child_count() == 1)
+                            .and_then(|arguments| arguments.named_child(0))
+                            .and_then(|a| argument_type(a, source, &ctx.value_types))
+                        {
+                            to_name = format!("{to_name}({argument})");
+                        }
                         out.push(RefDecl {
                             from_qualified_path: from.to_string(),
                             to_name,
@@ -2105,6 +2526,7 @@ fn extract_table_refs(sql: &str) -> Vec<(String, ContractRole)> {
 struct ContractScope<'a> {
     config: &'a DetectorConfig,
     free_fns: &'a HashSet<String>,
+    methods: &'a Methods<'a>,
 }
 
 /// Records the qualified path of every free function in the file — module-level, inside
@@ -2155,7 +2577,7 @@ fn collect_contracts(
         match child.kind() {
             "function_item" => {
                 if let Some(name) = field_text(child, "name", source) {
-                    let qualified = join_path(prefix, name);
+                    let qualified = scope.methods.path_of(child, prefix, name);
                     if let Some(params) = child.child_by_field_name("parameters") {
                         collect_param_events(params, source, &qualified, out);
                     }

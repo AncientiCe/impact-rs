@@ -72,7 +72,10 @@ pub struct SymbolDecl {
     /// A method's owner and signature, for linking an interface's method specs to the
     /// methods satisfying them (see `MethodShape`). Filled in by an adapter whose
     /// language satisfies interfaces structurally — Go, so far — for interface specs
-    /// (`is_abstract`) and concrete methods alike; `None` everywhere else.
+    /// (`is_abstract`) and concrete methods alike. Rust fills it in for every function of
+    /// an `impl`, whose path may then end in `[..]` telling it from others of the same path
+    /// (`Body::from[From<String>]`), and gives a `signature` to those of a generic trait: the
+    /// type of the one parameter that tells them apart. `None` everywhere else.
     pub method: Option<MethodShape>,
 }
 
@@ -130,7 +133,9 @@ pub enum RefTarget {
 /// member of a type the adapter could name, which the linker also looks for on the types
 /// that one extends. A leading `::` (`::render`) is a call that can't be a method, because
 /// nothing but a module stands in front of it, so a free function wins over a same-named
-/// method. `to_target` is what the adapter could work out about the name
+/// method. After either, the type of a call's one argument can follow in parentheses
+/// (`Body::from(&str)`), for a language where it decides between functions of one name.
+/// `to_target` is what the adapter could work out about the name
 /// from its own file: which module an import binds it to, or that it couldn't tell.
 #[derive(Debug, Clone)]
 pub struct RefDecl {
