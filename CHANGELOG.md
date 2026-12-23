@@ -4,6 +4,10 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- The GitHub Action works on Windows runners. It needed `unzip`, which they don't have.
+
 ## [0.13.0] - 2026-12-23
 
 Every entry below comes from comparing `impact` with each language's own tooling

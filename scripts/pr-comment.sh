@@ -45,7 +45,11 @@ get_impact() {
   (cd "$work" && tr -d '\r' <"impact-$target.sha256" | "${sha256[@]}" --check -) >&2 || return 1
 
   if [ "$RUNNER_OS" = Windows ]; then
-    unzip -q "$work"/impact-*.zip -d "$work" >&2 || return 1
+    # GitHub's Windows runners have no unzip in the bash that runs this.
+    ARCHIVE="$(cygpath -w "$work"/impact-*.zip)" DEST="$(cygpath -w "$work")" \
+      powershell -NoProfile -NonInteractive -Command \
+      '$ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"; Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:DEST' \
+      >&2 || return 1
     echo "$work/impact.exe"
   else
     tar -xzf "$work"/impact-*.tar.gz -C "$work" --strip-components=1 >&2 || return 1
@@ -88,7 +92,8 @@ report() {
 }
 report --json >"$work/report.json"
 report --markdown >"$work/report.md" || fail "This impact version has no 'diff --markdown'. Use a newer one."
-found="$(jq '[.direct, .indirect, .api, .events, .database] | map(length) | add' "$work/report.json")"
+# jq ends lines with CRLF on Windows.
+found="$(jq '[.direct, .indirect, .api, .events, .database] | map(length) | add' "$work/report.json" | tr -d '\r')"
 
 cat "$work/report.md" >>"$GITHUB_STEP_SUMMARY"
 
@@ -106,7 +111,7 @@ could_not_comment() {
 
 comments="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
 gh api --paginate "$comments?per_page=100" >"$work/comments.json" || could_not_comment
-existing="$(MARKER="$marker" jq -rs 'add | map(select(.body | startswith(env.MARKER))) | .[0].id // empty' "$work/comments.json")"
+existing="$(MARKER="$marker" jq -rs 'add | map(select(.body | startswith(env.MARKER))) | .[0].id // empty' "$work/comments.json" | tr -d '\r')"
 
 if [ -n "$existing" ]; then
   gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" \
