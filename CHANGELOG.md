@@ -47,6 +47,9 @@ httpx, 51% to 96% on Flask, 77% to 98% on axum, 82% to 98% on Hono, 85% to 97% o
 - Rust: `self.method()`, `Self::f()`, `Type::<T>::f()`, calls in match guards and in
   macros, imports inside functions, and re-exports of other crates (`pub use grep_printer
   as printer`) resolve.
+- TypeScript: an interface and a constant of the same name (`interface User`, `const User`)
+  are one symbol. They used to be two under one path, and which of them got the callers
+  changed from one index to the next.
 - TypeScript: calls inside a closure bound to a local (`const make = () => build()` in a
   `describe` block) were dropped.
 - TypeScript: abstract classes were not indexed, and neither were class fields holding an

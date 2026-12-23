@@ -177,6 +177,7 @@ impl LanguageAdapter for TsAdapter {
             &prefix,
             &mut out,
         );
+        merge_same_named(&mut out);
         mark_default_export(
             ast.tree.root_node(),
             ast.source.as_bytes(),
@@ -2125,6 +2126,49 @@ fn merge_interface_values(root: Node, source: &[u8], prefix: &str, out: &mut [Sy
             }
         }
     }
+}
+
+/// Leaves one symbol per path. Two would share every caller's reference, and only one of
+/// them could get it.
+///
+/// A type stays, stretched over its value half (see `merge_interface_values`); otherwise a
+/// function stays over a field, which is a local of that name inside it or a getter's.
+fn merge_same_named(out: &mut Vec<SymbolDecl>) {
+    let rank = |kind: &NodeKind| match kind {
+        NodeKind::Type | NodeKind::Trait => 0,
+        NodeKind::Function => 1,
+        _ => 2,
+    };
+    let mut kept: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<SymbolDecl> = Vec::with_capacity(out.len());
+    for symbol in out.drain(..) {
+        if matches!(symbol.kind, NodeKind::Contract(_)) {
+            merged.push(symbol);
+            continue;
+        }
+        let Some(&at) = kept.get(&symbol.qualified_path) else {
+            kept.insert(symbol.qualified_path.clone(), merged.len());
+            merged.push(symbol);
+            continue;
+        };
+        let first = &mut merged[at];
+        if first.kind == symbol.kind {
+            merged.push(symbol);
+            continue;
+        }
+        let (line, end_line) = (
+            first.line.min(symbol.line),
+            first.end_line.max(symbol.end_line),
+        );
+        if rank(&symbol.kind) < rank(&first.kind) {
+            *first = symbol;
+        }
+        if first.kind == NodeKind::Type {
+            first.line = line;
+            first.end_line = end_line;
+        }
+    }
+    *out = merged;
 }
 
 /// The expression under a TypeScript-only wrapper that does not change what the value is

@@ -254,7 +254,18 @@ impl<'g> Resolver<'g> {
         let mut default_exports = Vec::new();
         let mut module_scopes_by_segment: HashMap<&str, Vec<(Vec<&str>, NodeId)>> = HashMap::new();
 
-        for node in graph.nodes().filter(|n| keep(n)) {
+        // The graph holds its nodes in no particular order. Which of two symbols sharing a
+        // path is found under it must not change from one run to the next.
+        let mut nodes: Vec<&Node> = graph.nodes().filter(|n| keep(n)).collect();
+        nodes.sort_unstable_by(|a, b| {
+            (&a.file, a.line, &a.qualified_path, &a.id.0).cmp(&(
+                &b.file,
+                b.line,
+                &b.qualified_path,
+                &b.id.0,
+            ))
+        });
+        for node in nodes {
             if matches!(node.kind, NodeKind::Module) {
                 let segments: Vec<&str> = node.qualified_path.split("::").collect();
                 for segment in segments.iter().copied() {
