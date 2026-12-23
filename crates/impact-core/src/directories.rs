@@ -97,7 +97,9 @@ impl<'g> Directories<'g> {
         };
         let facts: Vec<&RefDecl> = refs
             .iter()
-            .filter(|r| r.kind == EdgeKind::HasType)
+            .filter(|r| {
+                r.kind == EdgeKind::HasType && !matches!(r.to_target, RefTarget::Declarations(_))
+            })
             .collect();
         let any_interface = graph.nodes().any(|n| n.is_abstract);
         if facts.is_empty() && !any_interface {

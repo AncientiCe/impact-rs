@@ -7,8 +7,10 @@ pub mod directories;
 pub mod engine;
 pub mod graph;
 pub mod indexer;
+mod library;
 pub mod linker;
 pub mod scope;
+pub mod typed;
 pub mod workspace;
 
 pub use adapter::{

@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{ContractKind, EdgeKind, MethodShape, NodeKind};
+use crate::typed::{ExpressionId, FileDeclarations};
 
 /// A parsed source file: the tree-sitter tree plus what produced it. `impact-core`
 /// depends on the generic `tree-sitter` crate (parsing infrastructure, language-agnostic)
@@ -131,6 +132,13 @@ pub enum RefTarget {
     /// TypeScript is as likely a plain object's as the one class's that declares a
     /// `status` getter. Never above `Confidence::Heuristic`.
     Property,
+    /// Expression number so and so of the file's `FileDeclarations`, for a language whose
+    /// adapter leaves following types to the linker (see `typed`). The reference's `to_name`
+    /// is only the last name in it.
+    Expression(ExpressionId),
+    /// Everything a file declares. Not a use of anything: its reference is an
+    /// `EdgeKind::HasType` one, and there is one for each file.
+    Declarations(Box<FileDeclarations>),
     /// The language has no file-level import that could narrow this name in the first
     /// place — Swift's whole-module namespace, where every top-level symbol is visible
     /// everywhere without ceremony. Structural resolution is then the best evidence

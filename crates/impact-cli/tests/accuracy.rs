@@ -633,3 +633,124 @@ fn go_function_named_like_a_builtin_keeps_its_callers() {
         exact(&["limits::Shortest"])
     );
 }
+
+/// The members of a Kotlin value are followed through function results, lambdas, smart casts
+/// and `by`, and those of a companion object belong to its class.
+#[test]
+fn kotlin_member_calls_follow_the_type_of_the_receiver() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Cart::close"),
+        exact(&[
+            "Main::Shelf",
+            "Main::companion",
+            "Main::dollars",
+            "Main::lambdas",
+            "Main::narrowed",
+            "Main::scoped",
+            "Main::shelved",
+        ])
+    );
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Clock::now"),
+        exact(&["Main::matched"])
+    );
+}
+
+/// `$$"..."` only fills in what follows two dollars.
+#[test]
+fn kotlin_strings_of_every_kind_are_read() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Cart::total"),
+        exact(&["Main::dollars", "Main::lambdas"])
+    );
+}
+
+/// A lambda whose type names a receiver (`Checks.() -> Unit`) has that receiver's members at
+/// hand, whether it is handed to a function or stored in a property of that type.
+#[test]
+fn kotlin_lambdas_with_a_receiver_reach_its_members() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Checks::fail"),
+        exact(&["Main::receivers", "Main::stated", "Shelf::local"])
+    );
+}
+
+#[test]
+fn kotlin_overloads_are_separate_symbols() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Cart::of[(Row,Int)]"),
+        exact(&["Cart::ofRow", "Main::companion"])
+    );
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Cart::of[(Row,List<Book>)]"),
+        exact(&["Cart::of[(Row,Int)]"])
+    );
+}
+
+/// `isEmpty` is declared for a `Cart` and for a `String`, and is imported under another name.
+#[test]
+fn kotlin_extensions_go_by_what_they_extend() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Extensions::isEmpty[Cart.()]"),
+        exact(&["Main::chained", "Main::negated"])
+    );
+    assert!(project
+        .direct("shop::src::main::kotlin::shop::Extensions::isEmpty[String.()]")
+        .is_empty());
+}
+
+#[test]
+fn kotlin_operators_and_delegates_count_as_callers() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Cart::invoke"),
+        exact(&["Main::invoked", "Shelf::current"])
+    );
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Extensions::Setting::setValue"),
+        exact(&["Shelf::current"])
+    );
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Extensions::Provided::provideDelegate"),
+        exact(&["Shelf::provided"])
+    );
+}
+
+/// A call through the base may end up in any override, which isn't certain.
+#[test]
+fn kotlin_calls_through_a_base_reach_its_overrides_as_probable() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::State::next"),
+        exact(&["Main::mixed"])
+    );
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::State::CLOSED::next"),
+        vec![("Main::mixed".into(), "Probable".into())]
+    );
+}
+
+#[test]
+fn kotlin_companion_functions_can_be_handed_on() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Cart::Cart::ofRow"),
+        exact(&["Main::handedOn"])
+    );
+}
+
+/// A property holding a function doesn't take a call whose arguments only fit the extension
+/// function of the same name.
+#[test]
+fn kotlin_property_of_the_same_name_leaves_an_extension_its_callers() {
+    let project = Project::index("kotlin_types");
+    assert_eq!(
+        project.direct("shop::src::main::kotlin::shop::Extensions::then"),
+        exact(&["Extensions::twice"])
+    );
+}

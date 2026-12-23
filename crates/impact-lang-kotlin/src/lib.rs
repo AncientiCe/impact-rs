@@ -1,28 +1,26 @@
-//! A Kotlin `LanguageAdapter` (Android — Java is explicitly out of scope). Mirrors every
-//! other adapter's structure and scope boundaries (see `impact-lang-ts`'s module doc):
-//! functions, classes, and methods (`extract_symbols`), calls (`extract_references`), no
-//! contract detection (`extract_contract_refs` always returns empty — an honest empty
-//! result, not a stub).
+//! A Kotlin `LanguageAdapter` (Java is explicitly out of scope): types, functions and the
+//! properties that run code (`extract_symbols`), and what every file declares and uses
+//! (`extract_references`, see `references`). No contract detection: `extract_contract_refs`
+//! always returns nothing.
 //!
-//! One real difference from every other adapter, found via a real parse-tree dump before
-//! writing this: this grammar doesn't expose a function's/class's body as a named field
-//! at all — `child_by_field_name("body")` returns `None` for both. The body is a
-//! positional child (`function_body` wrapping a `block`, or `class_body` directly), found
-//! here by scanning for that child *kind* instead (`first_child_of_kind`), the same
-//! technique `impact-lang-go` already needed for `type_declaration`'s name.
+//! What a Kotlin call means depends on types declared in other files, so this only writes
+//! each file down. `impact_core::typed` puts the files together.
 //!
-//! Detects tests via the `@Test` annotation (JUnit, the standard on Android/Kotlin) —
-//! unlike TypeScript's fragmented Jest/Vitest/Mocha situation, `@Test` is a single,
-//! unambiguous, near-universal convention here, so (like Python's/Go's naming
-//! conventions) it's cheap enough to wire up. The annotation shows up as an inline
-//! `modifiers` child of the function declaration itself, not a preceding sibling the way
-//! Rust's `#[test]` does.
+//! The grammar gives most parts of a declaration no field name, so they are found by their
+//! kind and their place instead.
+//!
+//! Tests are recognized by an annotation whose last segment is `Test`, as JUnit's and
+//! `kotlin.test`'s are.
 
+mod references;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
+use impact_core::typed::DeclarationKind;
 use impact_core::{
-    ContractRef, EdgeKind, FileAst, FileScope, LanguageAdapter, NodeKind, RefDecl, RefTarget,
-    SymbolDecl,
+    ContractRef, FileAst, LanguageAdapter, MethodShape, NodeKind, RefDecl, SymbolDecl,
 };
 use tree_sitter::Node;
 
@@ -48,7 +46,10 @@ impl LanguageAdapter for KotlinAdapter {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&Self::language())?;
         let tree = parser
-            .parse(source, None)
+            .parse(
+                with_plain_strings(&without_context_parameters(source)).as_ref(),
+                None,
+            )
             .ok_or_else(|| anyhow::anyhow!("tree-sitter failed to parse {}", path.display()))?;
         Ok(FileAst {
             path: path.to_string_lossy().replace('\\', "/"),
@@ -58,31 +59,30 @@ impl LanguageAdapter for KotlinAdapter {
     }
 
     fn extract_symbols(&self, ast: &FileAst) -> Vec<SymbolDecl> {
-        let prefix = module_prefix(&ast.path);
-        let mut out = Vec::new();
-        walk(
-            ast.tree.root_node(),
-            ast.source.as_bytes(),
-            &prefix,
-            &mut out,
-        );
-        out
+        outline(ast)
+            .into_iter()
+            .filter_map(|declared| {
+                let kind = declared.symbol?;
+                Some(SymbolDecl {
+                    kind,
+                    qualified_path: declared.path,
+                    line: declared.node.start_position().row + 1,
+                    end_line: declared.node.end_position().row + 1,
+                    is_test: kind == NodeKind::Function
+                        && has_test_annotation(declared.node, ast.source.as_bytes()),
+                    is_generated: false,
+                    is_default_export: false,
+                    is_abstract: false,
+                    method: declared
+                        .is_variant
+                        .then_some(MethodShape { signature: None }),
+                })
+            })
+            .collect()
     }
 
     fn extract_references(&self, ast: &FileAst) -> Vec<RefDecl> {
-        let prefix = module_prefix(&ast.path);
-        let source = ast.source.as_bytes();
-        let scope = build_scope(ast.tree.root_node(), source, &prefix);
-        let mut out = Vec::new();
-        collect_refs(
-            ast.tree.root_node(),
-            source,
-            &prefix,
-            None,
-            &scope,
-            &mut out,
-        );
-        out
+        references::extract(ast, &outline(ast))
     }
 
     fn extract_contract_refs(&self, _ast: &FileAst) -> Vec<ContractRef> {
@@ -90,14 +90,277 @@ impl LanguageAdapter for KotlinAdapter {
     }
 }
 
+/// `source` with each `context(session: Session)` in front of a declaration blanked out,
+/// which the grammar doesn't know and loses the declarations around it over. Everything
+/// else stays where it is.
+fn without_context_parameters(source: &str) -> Cow<'_, str> {
+    const DECLARATIONS: &[&str] = &[
+        "@",
+        "abstract",
+        "class",
+        "fun",
+        "infix",
+        "inline",
+        "internal",
+        "open",
+        "operator",
+        "override",
+        "private",
+        "protected",
+        "public",
+        "suspend",
+        "tailrec",
+        "val",
+        "var",
+    ];
+    let mut hidden = Vec::new();
+    let mut at = 0;
+    for line in source.split_inclusive('\n') {
+        let start = at + line.len() - line.trim_start().len();
+        at += line.len();
+        if !line.trim_start().starts_with("context(") {
+            continue;
+        }
+        let mut depth = 0;
+        let end = source[start..].find(|c| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            c == ')' && depth == 0
+        });
+        let Some(end) = end.map(|end| start + end + 1) else {
+            continue;
+        };
+        let behind = source[end..].trim_start();
+        if DECLARATIONS.iter().any(|word| behind.starts_with(word)) {
+            hidden.push(start..end);
+        }
+    }
+    if hidden.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut shown = String::with_capacity(source.len());
+    let mut from = 0;
+    for range in hidden {
+        shown.push_str(&source[from..range.start]);
+        let blank = source[range.clone()].bytes();
+        shown.extend(blank.map(|b| if b == b'\n' { '\n' } else { ' ' }));
+        from = range.end;
+    }
+    shown.push_str(&source[from..]);
+    Cow::Owned(shown)
+}
+
+/// `source` with every `$$"..."` turned into the plain string that means the same, which is
+/// the only kind the grammar knows. Everything else stays where it is.
+fn with_plain_strings(source: &str) -> Cow<'_, str> {
+    let dollars = |from: usize| source[from..].bytes().take_while(|b| *b == b'$').count();
+    let mut hidden = Vec::new();
+    let mut at = 0;
+    while let Some(found) = source[at..].find("$$") {
+        let start = at + found;
+        let count = dollars(start);
+        at = start + count;
+        let rest = &source[at..];
+        let quote = match (rest.starts_with("\"\"\""), rest.starts_with('"')) {
+            (true, _) => "\"\"\"",
+            (false, true) => "\"",
+            _ => continue,
+        };
+        hidden.extend(start..at);
+        at += quote.len();
+        while at < source.len() && !source[at..].starts_with(quote) {
+            match source.as_bytes()[at] {
+                b'\\' if quote.len() == 1 => at += 2,
+                b'$' => {
+                    let run = dollars(at);
+                    let shown = usize::from(run >= count);
+                    hidden.extend(at..at + run - shown);
+                    at += run;
+                }
+                _ => at += 1,
+            }
+            while at < source.len() && !source.is_char_boundary(at) {
+                at += 1;
+            }
+        }
+        at = (at + quote.len()).min(source.len());
+    }
+    if hidden.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut hidden = hidden.into_iter().peekable();
+    let shown = source.char_indices().map(|(i, c)| {
+        // Only ever a `$`, which is as long as a space.
+        match hidden.next_if_eq(&i) {
+            Some(_) => ' ',
+            None => c,
+        }
+    });
+    Cow::Owned(shown.collect())
+}
+
+/// Something a file declares, outside any function.
+pub(crate) struct Declared<'t> {
+    pub node: Node<'t>,
+    pub name: String,
+    pub path: String,
+    pub kind: DeclarationKind,
+    /// The index of the type it is in, which always comes before it.
+    pub owner: Option<u32>,
+    /// What it is indexed as, if it is.
+    symbol: Option<NodeKind>,
+    /// Whether its path had to be told from that of another one.
+    is_variant: bool,
+}
+
+/// Every declaration of a file that has a name of its own.
+fn outline(ast: &FileAst) -> Vec<Declared<'_>> {
+    let mut outline = Outline {
+        source: &ast.source,
+        found: Vec::new(),
+    };
+    outline.declarations(ast.tree.root_node(), None, &module_prefix(&ast.path));
+    let mut found = outline.found;
+    tell_overloads_apart(&mut found, &ast.source);
+    found
+}
+
+struct Outline<'t> {
+    source: &'t str,
+    found: Vec<Declared<'t>>,
+}
+
+impl<'t> Outline<'t> {
+    fn add(
+        &mut self,
+        node: Node<'t>,
+        name: &str,
+        path: String,
+        kind: DeclarationKind,
+        owner: Option<u32>,
+        symbol: Option<NodeKind>,
+    ) -> u32 {
+        self.found.push(Declared {
+            node,
+            name: name.trim_matches('`').to_string(),
+            path,
+            kind,
+            owner,
+            symbol,
+            is_variant: false,
+        });
+        self.found.len() as u32 - 1
+    }
+
+    fn declarations(&mut self, around: Node<'t>, owner: Option<u32>, prefix: &str) {
+        for node in named_children(around) {
+            let name = match node.kind() {
+                "enum_entry" => child_of_kind(node, "identifier"),
+                "type_alias" => node.child_by_field_name("type"),
+                _ => node.child_by_field_name("name"),
+            };
+            let name = name.map(|n| text(n, self.source));
+            match (node.kind(), name) {
+                ("function_declaration", Some(name)) => {
+                    let path = join_path(prefix, name);
+                    let symbol = Some(NodeKind::Function);
+                    self.add(node, name, path, DeclarationKind::Function, owner, symbol);
+                }
+                ("class_declaration" | "object_declaration" | "enum_entry", Some(name)) => {
+                    let path = join_path(prefix, name);
+                    let kind = match node.kind() {
+                        "class_declaration" => DeclarationKind::Type,
+                        _ => DeclarationKind::Object,
+                    };
+                    let symbol = (node.kind() != "enum_entry").then_some(NodeKind::Type);
+                    let index = self.add(node, name, path.clone(), kind, owner, symbol);
+                    self.members(node, index, &path);
+                }
+                // Its members go by its owner's name.
+                ("companion_object", name) => {
+                    let name = name.unwrap_or("Companion");
+                    let path = join_path(prefix, name);
+                    let kind = DeclarationKind::Companion;
+                    let index = self.add(node, name, path, kind, owner, None);
+                    self.members(node, index, prefix);
+                }
+                ("type_alias", Some(name)) => {
+                    let path = join_path(prefix, name);
+                    self.add(node, name, path, DeclarationKind::Alias, owner, None);
+                }
+                ("property_declaration", _) => {
+                    let symbol = runs_code(node).then_some(NodeKind::Field);
+                    for name in bound_names(node) {
+                        let name = text(name, self.source);
+                        let path = join_path(prefix, name);
+                        self.add(node, name, path, DeclarationKind::Value, owner, symbol);
+                    }
+                }
+                // A declaration the parser stumbled over still has the ones after it.
+                ("ERROR", _) => self.declarations(node, owner, prefix),
+                _ => {}
+            }
+        }
+    }
+
+    fn members(&mut self, node: Node<'t>, index: u32, prefix: &str) {
+        for parameter in constructor_parameters(node) {
+            if is_property(parameter) {
+                if let Some(name) = child_of_kind(parameter, "identifier") {
+                    let name = text(name, self.source);
+                    let path = join_path(prefix, name);
+                    let kind = DeclarationKind::Value;
+                    self.add(parameter, name, path, kind, Some(index), None);
+                }
+            }
+        }
+        for body in ["class_body", "enum_class_body"] {
+            if let Some(body) = child_of_kind(node, body) {
+                self.declarations(body, Some(index), prefix);
+            }
+        }
+    }
+}
+
+/// Kotlin lets functions share a name when they take different things. Each gets what it
+/// takes behind its name: `close[Cart.(String)]`.
+fn tell_overloads_apart(found: &mut [Declared], source: &str) {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for declared in found.iter().filter(|d| d.symbol.is_some()) {
+        *count.entry(declared.path.clone()).or_default() += 1;
+    }
+    for declared in found.iter_mut() {
+        let is_shared = count.get(&declared.path).is_some_and(|n| *n > 1);
+        if !is_shared || declared.kind != DeclarationKind::Function {
+            continue;
+        }
+        let without_spaces = |node: Node| -> String {
+            let written = text(node, source);
+            written.chars().filter(|c| !c.is_whitespace()).collect()
+        };
+        let receiver = receiver_type(declared.node)
+            .map(|r| format!("{}.", without_spaces(r)))
+            .unwrap_or_default();
+        let parameters: Vec<String> = function_parameters(declared.node)
+            .into_iter()
+            .filter_map(|(parameter, _)| type_child(parameter))
+            .map(without_spaces)
+            .collect();
+        let taken = format!("{receiver}({})", parameters.join(","));
+        // `::` separates the parts of a path, and `[` starts this one.
+        declared.path = format!("{}[{}]", declared.path, taken.replace(['[', ']'], ""));
+        declared.is_variant = true;
+    }
+}
+
 /// Derives a module path from a file path relative to the project root, e.g.
-/// `src/payment/Service.kt` -> `payment::Service`. Same approximation and rationale as
-/// every other adapter's `module_prefix`: doesn't follow Gradle source sets or Kotlin
-/// package declarations (which, like Go's, are logically per-directory rather than
-/// per-file) — good enough for structural blast-radius.
+/// `src/payment/Service.kt` -> `payment::Service`. The package a file declares needn't
+/// match its folder, so that is written down separately.
 fn module_prefix(rel_path: &str) -> String {
-    let path = rel_path.replace('\\', "/");
-    let path = path.strip_prefix("src/").unwrap_or(&path);
+    let path = rel_path.strip_prefix("src/").unwrap_or(rel_path);
     let path = path.strip_suffix(".kt").unwrap_or(path);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segments.join("::")
@@ -111,316 +374,138 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn field_text<'a>(node: Node, field: &str, source: &'a [u8]) -> Option<&'a str> {
-    node.child_by_field_name(field)?.utf8_text(source).ok()
+pub(crate) fn text<'a>(node: Node, source: &'a str) -> &'a str {
+    source.get(node.byte_range()).unwrap_or_default()
 }
 
-/// This grammar doesn't field-name a declaration's body — see the module doc. Finds the
-/// first direct child of the given kind instead.
-fn first_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+pub(crate) fn named_children(node: Node) -> Vec<Node> {
+    let mut cursor = node.walk();
+    let found = node
+        .named_children(&mut cursor)
+        .filter(|c| !matches!(c.kind(), "line_comment" | "block_comment"))
+        .collect();
+    found
+}
+
+pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     let mut cursor = node.walk();
     let found = node.children(&mut cursor).find(|c| c.kind() == kind);
     found
 }
 
-fn push(
-    out: &mut Vec<SymbolDecl>,
-    kind: NodeKind,
-    prefix: &str,
-    name: &str,
-    node: Node,
-    is_test: bool,
-) {
-    out.push(SymbolDecl {
-        kind,
-        qualified_path: join_path(prefix, name),
-        line: node.start_position().row + 1,
-        end_line: node.end_position().row + 1,
-        is_test,
-        is_generated: false,
-        is_default_export: false,
-        is_abstract: false,
-        method: None,
-    });
+pub(crate) fn is_type(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "user_type"
+            | "nullable_type"
+            | "non_nullable_type"
+            | "function_type"
+            | "parenthesized_type"
+            | "dynamic"
+    )
 }
 
-/// Whether `function_decl` carries a `@Test`-shaped annotation (matches `@Test`,
-/// `@org.junit.jupiter.api.Test`, or any other qualified path ending in `Test` — the
-/// rightmost segment is what `last_identifier_text` extracts, so JUnit4 and JUnit5's
-/// differently-qualified annotations are both recognized uniformly).
-fn has_test_annotation(function_decl: Node, source: &[u8]) -> bool {
-    let Some(modifiers) = first_child_of_kind(function_decl, "modifiers") else {
-        return false;
+pub(crate) fn type_child(node: Node) -> Option<Node> {
+    named_children(node).into_iter().find(|c| is_type(*c))
+}
+
+/// The type in front of an extension's name.
+pub(crate) fn receiver_type(declaration: Node) -> Option<Node> {
+    named_children(declaration)
+        .into_iter()
+        .take_while(|c| {
+            !matches!(
+                c.kind(),
+                "identifier"
+                    | "variable_declaration"
+                    | "multi_variable_declaration"
+                    | "function_value_parameters"
+            )
+        })
+        .find(|c| is_type(*c))
+}
+
+/// The parameters of a function, each with its default value.
+pub(crate) fn function_parameters(function: Node) -> Vec<(Node, Option<Node>)> {
+    let Some(list) = child_of_kind(function, "function_value_parameters") else {
+        return Vec::new();
     };
-    let mut cursor = modifiers.walk();
-    let has_test = modifiers
-        .children(&mut cursor)
-        .any(|m| m.kind() == "annotation" && last_identifier_text(m, source) == Some("Test"));
-    has_test
-}
-
-/// The rightmost identifier-like leaf in an expression: `foo` for `foo()`, `method` for
-/// `t.method()`, `Test` for `@Test` or `@org.junit.jupiter.api.Test`. Same structural,
-/// non-type-aware approach as every other adapter's `last_identifier_text`.
-fn last_identifier_text<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
-    if node.kind() == "identifier" {
-        return node.utf8_text(source).ok();
-    }
-    let mut cursor = node.walk();
-    let mut result = None;
-    for child in node.children(&mut cursor) {
-        if let Some(text) = last_identifier_text(child, source) {
-            result = Some(text);
-        }
-    }
-    result
-}
-
-/// Walks top-level declarations and class bodies, extracting one `SymbolDecl` per
-/// function, class, and method (Kotlin reuses `function_declaration` for both, so no
-/// separate method-kind handling is needed — just recursion into a class's body). Doesn't
-/// descend into function bodies — nested declarations are out of scope, matching every
-/// other adapter's `walk`.
-fn walk(node: Node, source: &[u8], prefix: &str, out: &mut Vec<SymbolDecl>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    let mut found: Vec<(Node, Option<Node>)> = Vec::new();
+    for child in named_children(list) {
         match child.kind() {
-            "function_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    push(
-                        out,
-                        NodeKind::Function,
-                        prefix,
-                        name,
-                        child,
-                        has_test_annotation(child, source),
-                    );
-                }
-            }
-            "class_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    push(out, NodeKind::Type, prefix, name, child, false);
-                    if let Some(body) = first_child_of_kind(child, "class_body") {
-                        let new_prefix = join_path(prefix, name);
-                        walk(body, source, &new_prefix, out);
-                    }
-                }
-            }
-            "property_declaration" => {
-                if let Some(name) = top_level_binding(child, source) {
-                    push(out, NodeKind::Field, prefix, name, child, false);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// A top-level property whose initializer *calls* something runs that call when the
-/// module loads, which makes the property a call site with a name — the only name there
-/// is to attribute the call to, since no function encloses it. Without this,
-/// `val CLIENT = buildClient()` disappeared from `buildClient`'s blast radius.
-///
-/// A property that calls nothing (`val LIMIT = 10`) isn't a call site and isn't indexed:
-/// this is about not losing edges, not about cataloguing constants.
-///
-/// The name is the first identifier under the declaration's binding pattern, which a real
-/// parse-tree dump confirms comes before the `=` and so before the callee's own
-/// identifier — this must not pick up `compute` from `val STARTUP = compute()`.
-fn top_level_binding<'a>(declaration: Node<'a>, source: &'a [u8]) -> Option<&'a str> {
-    let mut value_runs_a_call = false;
-    let mut past_equals = false;
-    let mut cursor = declaration.walk();
-    for child in declaration.children(&mut cursor) {
-        if child.kind() == "=" {
-            past_equals = true;
-            continue;
-        }
-        if past_equals && contains_call(child) {
-            value_runs_a_call = true;
-            break;
-        }
-    }
-    if !value_runs_a_call {
-        return None;
-    }
-    let mut cursor = declaration.walk();
-    for child in declaration.children(&mut cursor) {
-        if child.kind() == "=" {
-            break;
-        }
-        if let Some(name) = first_identifier(child, source) {
-            return Some(name);
-        }
-    }
-    None
-}
-
-/// The first identifier-like leaf in a subtree.
-fn first_identifier<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
-    if matches!(node.kind(), "identifier" | "simple_identifier") {
-        return node.utf8_text(source).ok();
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = first_identifier(child, source) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Whether this subtree performs a call — the test for "does this initializer do work?".
-fn contains_call(node: Node) -> bool {
-    if node.kind() == "call_expression" {
-        return true;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if contains_call(child) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The package directory a file belongs to — its module path minus the filename. Kotlin
-/// scopes by package, so a name with no import behind it is most likely declared in a
-/// sibling file of the same directory rather than unresolvable.
-fn package_module(prefix: &str) -> String {
-    let mut segments: Vec<&str> = prefix.split("::").filter(|s| !s.is_empty()).collect();
-    segments.pop();
-    segments.join("::")
-}
-
-/// Reads this file's `import` headers and top-level declarations into a `FileScope`.
-///
-/// Imports are read from the header's source text rather than by node kind: the exact
-/// shape of an import in this grammar varies with what's being imported (a class, a
-/// top-level function, an alias, a star), while the text is always `import a.b.c` or
-/// `import a.b.*`, which is all this needs.
-fn build_scope(root: Node, source: &[u8], prefix: &str) -> FileScope {
-    let package = package_module(prefix);
-    let mut scope = FileScope::new(prefix, RefTarget::Module(package));
-    collect_scope_entries(root, source, &mut scope);
-    scope
-}
-
-fn collect_scope_entries(node: Node, source: &[u8], scope: &mut FileScope) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            kind if kind.contains("import") => {
-                if let Ok(text) = child.utf8_text(source) {
-                    add_import_from_text(text, scope);
-                }
-            }
-            "function_declaration" | "class_declaration" | "object_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    scope.declare_local(name);
-                }
-            }
-            // The header list and the source file's top level both wrap what we want.
-            _ => collect_scope_entries(child, source, scope),
-        }
-    }
-}
-
-/// Parses one `import a.b.name` / `import a.b.*` / `import a.b.name as alias` header.
-fn add_import_from_text(text: &str, scope: &mut FileScope) {
-    let Some(path) = text.trim().strip_prefix("import") else {
-        return;
-    };
-    let path = path.trim();
-    let (path, alias) = match path.split_once(" as ") {
-        Some((path, alias)) => (path.trim(), Some(alias.trim())),
-        None => (path, None),
-    };
-    let mut segments: Vec<&str> = path.split('.').map(str::trim).collect();
-    let Some(last) = segments.pop() else {
-        return;
-    };
-    let module = segments.join("::");
-    if last == "*" {
-        scope.add_wildcard(module);
-        return;
-    }
-    scope.add_import(alias.unwrap_or(last), module);
-}
-
-/// Where a call's callee points: a bare name (this package unless an import says
-/// otherwise), `this.method()`, or a call through an imported name. A call on any other
-/// receiver has no declared type here to look up.
-fn call_target(callee: Node, source: &[u8], scope: &FileScope) -> RefTarget {
-    let Ok(text) = callee.utf8_text(source) else {
-        return RefTarget::Opaque;
-    };
-    match text.split_once('.') {
-        None => scope.bare(text.trim()),
-        Some(("this", _)) => scope.own(),
-        Some((receiver, _)) => scope.qualified(receiver.trim()),
-    }
-}
-
-/// Walks the same declaration shapes as `walk`, but descends into function/method bodies
-/// (which `walk` deliberately doesn't) to find `call_expression`s, recording each as a
-/// `RefDecl` from the enclosing function. `current_fn` is `None` outside any function
-/// body, matching every other adapter's `collect_refs`.
-fn collect_refs(
-    node: Node,
-    source: &[u8],
-    prefix: &str,
-    current_fn: Option<&str>,
-    scope: &FileScope,
-    out: &mut Vec<RefDecl>,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "function_declaration" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    let qualified = join_path(prefix, name);
-                    if let Some(body) = first_child_of_kind(child, "function_body") {
-                        collect_refs(body, source, prefix, Some(&qualified), scope, out);
-                    }
-                }
-            }
-            "call_expression" => {
-                if let (Some(from), Some(func)) = (current_fn, child.child(0)) {
-                    if let Some(name) = last_identifier_text(func, source) {
-                        out.push(RefDecl {
-                            from_qualified_path: from.to_string(),
-                            to_name: name.to_string(),
-                            kind: EdgeKind::Calls,
-                            to_target: call_target(func, source, scope),
-                        });
-                    }
-                }
-                collect_refs(child, source, prefix, current_fn, scope, out);
-            }
-            "class_declaration" => {
-                if let (Some(name), Some(body)) = (
-                    field_text(child, "name", source),
-                    first_child_of_kind(child, "class_body"),
-                ) {
-                    let new_prefix = join_path(prefix, name);
-                    collect_refs(body, source, &new_prefix, current_fn, scope, out);
-                }
-            }
-            // At the top level (`current_fn` is `None`) a property's initializer is the
-            // only named thing its calls can belong to.
-            "property_declaration" if current_fn.is_none() => {
-                match top_level_binding(child, source) {
-                    Some(name) => {
-                        let qualified = join_path(prefix, name);
-                        collect_refs(child, source, prefix, Some(&qualified), scope, out);
-                    }
-                    None => collect_refs(child, source, prefix, current_fn, scope, out),
-                }
-            }
+            "parameter" => found.push((child, None)),
+            "parameter_modifiers" => {}
             _ => {
-                collect_refs(child, source, prefix, current_fn, scope, out);
+                if let Some((_, default)) = found.last_mut() {
+                    *default = Some(child);
+                }
             }
         }
     }
+    found
+}
+
+pub(crate) fn constructor_parameters(class: Node) -> Vec<Node> {
+    child_of_kind(class, "primary_constructor")
+        .and_then(|c| child_of_kind(c, "class_parameters"))
+        .map(named_children)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.kind() == "class_parameter")
+        .collect()
+}
+
+/// Whether a constructor's parameter also is a property.
+fn is_property(parameter: Node) -> bool {
+    ["val", "var"]
+        .iter()
+        .any(|word| child_of_kind(parameter, word).is_some())
+}
+
+/// The names a property declaration gives, more than one when it takes a value apart.
+pub(crate) fn bound_names(property: Node) -> Vec<Node> {
+    let variables = match child_of_kind(property, "multi_variable_declaration") {
+        Some(several) => named_children(several),
+        None => child_of_kind(property, "variable_declaration")
+            .into_iter()
+            .collect(),
+    };
+    variables
+        .into_iter()
+        .filter_map(|v| child_of_kind(v, "identifier"))
+        .collect()
+}
+
+/// Whether reading a property or setting it up runs any function. Only such a property is
+/// indexed: it is what the calls in it belong to, and this isn't about cataloguing
+/// constants (`val LIMIT = 10`).
+fn runs_code(property: Node) -> bool {
+    named_children(property)
+        .into_iter()
+        .any(|part| match part.kind() {
+            "getter" | "setter" => child_of_kind(part, "function_body").is_some(),
+            "property_delegate" => true,
+            "modifiers" => false,
+            _ => contains_call(part),
+        })
+}
+
+fn contains_call(node: Node) -> bool {
+    node.kind() == "call_expression" || named_children(node).into_iter().any(contains_call)
+}
+
+/// `@Test`, also written out (`@org.junit.jupiter.api.Test`) or with arguments.
+fn has_test_annotation(function: Node, source: &[u8]) -> bool {
+    let annotations = child_of_kind(function, "modifiers")
+        .map(named_children)
+        .unwrap_or_default();
+    annotations
+        .into_iter()
+        .filter(|m| m.kind() == "annotation")
+        .any(|annotation| {
+            let written = annotation.utf8_text(source).unwrap_or_default();
+            let name = written.split('(').next().unwrap_or_default();
+            let last = name.rsplit(['.', '@', ':']).next().unwrap_or_default();
+            last.trim() == "Test"
+        })
 }

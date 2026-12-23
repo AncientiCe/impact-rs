@@ -7,15 +7,29 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 ### Added
 
 - The GitHub Action has a `v1` tag: `uses: AncientiCe/impact-rs@v1`.
-- `scripts/accuracy` measures `impact` against language servers on eleven open-source
+- `scripts/accuracy` measures `impact` against language servers on fourteen open-source
   projects.
 - Go: a function or method used as a value (`Run: serve`, `mux.Handle("/", s.handle)`) is
   now a dependent, also in a package-level variable.
 - Go: an interface that embeds others is linked to the types implementing it, and a type
   counts the methods it gets from the types it embeds.
+- Kotlin: objects, companion object members, the members of enum entries, and properties that
+  run code (a getter, a `by` delegate, a call as the initial value) are indexed. A companion's
+  members belong to its class: `Cart::of`.
+- Kotlin: operators and delegates count as callers of the `operator` functions behind them
+  (`invoke`, `getValue`, `provideDelegate`), and so do functions handed on as `Cart::of`.
 
 ### Changed
 
+- Kotlin: a call goes to the function the receiver's type has, followed through function
+  results, properties, smart casts, lambdas and their receivers, generics, extensions and
+  inheritance in any file of the project. Imports go by package, not by folder. On 200
+  functions each of three projects, the share of real callers in Kotlin files found went from
+  71-93% to 98-100%, the share of `exact` ones that are right from 77-97% to 99-100%, and the callers
+  listed as `heuristic` from 2,750 to 13.
+- Kotlin: overloads and extension functions of one name are separate symbols, shown as
+  `Cart::of[(Row,Int)]` and `isEmpty[Cart.()]`. `Cart::of` in `--change` still means all of
+  them.
 - Go: `go.mod` is read, so an import means exactly the directory it names. Imports from
   outside the project no longer match a folder or file of the same name: every use of the
   standard library's `context.WithValue` counted as an `exact` caller of a project's own
@@ -42,6 +56,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
   beside it as `exact`.
 - Rust: a dependency from outside the project (`cookie::CookieJar`) is no longer
   taken for a module of the project with the same name.
+- Kotlin: a negated call (`!cart.isEmpty()`) keeps its receiver, and `context(...)` parameters
+  and `$$"..."` strings no longer hide the code around them.
 - The GitHub Action works on Windows runners. It needed `unzip`, which they don't have.
 
 ## [0.13.0] - 2026-12-23

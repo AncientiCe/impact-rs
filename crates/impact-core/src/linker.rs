@@ -5,6 +5,7 @@ use crate::adapter::{
 };
 use crate::directories::{Directories, Resolved};
 use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
+use crate::typed::Typed;
 
 /// Resolves a name (however precisely an adapter or a user could state it) against a
 /// graph's `Function`, `Field` (used for enum variants — see `impact-lang-rust`), and
@@ -490,6 +491,8 @@ impl<'g> Resolver<'g> {
                 }
             }
             RefTarget::Unscoped => self.resolve(&r.to_name),
+            // `Typed` has these.
+            RefTarget::Expression(_) | RefTarget::Declarations(_) => None,
         }
     }
 
@@ -1276,6 +1279,7 @@ pub fn link(
 ) -> Vec<Edge> {
     let resolver = Resolver::build(graph);
     let directories = Directories::new(graph, packages, refs);
+    let typed = Typed::new(graph, refs);
     let packages = Packages::new(packages);
     let evidence = Evidence {
         reexports: std::rc::Rc::new(Reexports::from_refs(refs, |barrel, r| {
@@ -1305,6 +1309,17 @@ pub fn link(
         }
         let from_ids = resolver.enclosing_symbol(&r.from_qualified_path);
         for from_id in &from_ids {
+            if Typed::handles(r) {
+                let file = graph.node(from_id).map_or("", |n| n.file.as_str());
+                let found = typed.resolve(r, file);
+                edges.extend(found.into_iter().map(|(to, confidence)| Edge {
+                    from: from_id.clone(),
+                    to,
+                    kind: r.kind,
+                    confidence,
+                }));
+                continue;
+            }
             let (language, package) = owners.get(from_id).copied().unwrap_or_default();
             let rewritten = if Directories::handles(r) {
                 let file = graph.node(from_id).map_or("", |n| n.file.as_str());
