@@ -19,7 +19,24 @@ impact 0.13.0, 200 functions per project, seed 2026, measured on Windows on 2026
 
 19 of axum's 26 wrong `exact` results are callers of `Body::from`, which has one implementation per source type. `impact` 0.13.0 treats them as one function. Later versions don't.
 
-Go, Kotlin, Swift and C++ have not been measured.
+Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" is the code after 0.13.0:
+
+| Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|
+| cobra | 0.13.0 | 98% (768/782) | 99% (373/376) | 95% (349/366) | 82% (46/56) |
+| | now | 100% (782/782) | 100% (781/783) | 100% (1/1) | none |
+| gin | 0.13.0 | 100% (808/809) | 100% (693/695) | 93% (38/41) | 13% (77/605) |
+| | now | 100% (809/809) | 100% (786/786) | 100% (16/16) | 88% (7/8) |
+| caddy | 0.13.0 | 93% (608/653) | 99% (396/399) | 93% (189/204) | 8% (23/297) |
+| | now | 100% (653/653) | 100% (639/641) | 75% (9/12) | 18% (5/28) |
+| chi | 0.13.0 | 93% (422/453) | 99% (292/294) | 71% (96/135) | 40% (34/86) |
+| | now | 100% (453/453) | 100% (453/453) | none | none |
+| Hugo | 0.13.0 | can't index it | | | |
+| | now | 99% (570/573) | 98% (565/575) | 100% (3/3) | 10% (2/21) |
+
+cobra, gin and caddy are the projects the Go changes were made on, with other functions. chi and Hugo were only measured afterwards, though a call form missing in an earlier Hugo sample was then added. The two calls of `min` missed in Hugo here have been fixed since, too.
+
+Kotlin, Swift and C++ have not been measured.
 
 ## Running it
 
@@ -29,10 +46,19 @@ It needs Python 3.10 or newer, Git, and these on `PATH`:
 - for httpx and Flask: `npm install -g pyright` (measured with 1.1.414)
 - for Hono and Zod: `npm install -g typescript@5 typescript-language-server` (5.9.3 and 6.1.0)
 - for ripgrep and axum: `rust-analyzer` (0.3.3162) and a Rust toolchain
+- for the Go projects: `gopls` (0.25.0) and a Go toolchain (1.27.5), or Docker, as below
 
 ```sh
 python scripts/accuracy/measure.py --work /tmp/impact-accuracy
 python scripts/accuracy/measure.py --work /tmp/impact-accuracy --show 20 flask
+```
+
+`go.Dockerfile` has what the Go projects need, and builds `impact` from this repository:
+
+```sh
+docker build -t impact-accuracy-go -f scripts/accuracy/go.Dockerfile scripts/accuracy
+docker run --rm -v "$PWD:/repo:ro" -v impact-accuracy:/work -e CARGO_TARGET_DIR=/work/target -w /repo impact-accuracy-go sh -c \
+  "cargo build --release --locked -p impact-cli && python3 scripts/accuracy/measure.py --work /work --impact /work/target/release/impact cobra gin caddy chi hugo"
 ```
 
 Each project takes up to about a minute. `--show` prints missed callers and wrong `exact` results. `--seed` picks other functions. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
@@ -45,6 +71,8 @@ Each project takes up to about a minute. `--show` prints missed callers and wron
 - Python's `__init__` is left out, because Pyright doesn't list the places that construct a class.
 - Functions written inside a `macro_rules!` are left out, because rust-analyzer lists no references to them. (0.13.0 doesn't index any.)
 - For Hono and Zod, methods that override or are overridden are left out (19 and 36 here), because the TypeScript server answers for all of them at once.
+- For Go, methods that implement an interface's method, and those of an interface something implements, are left out (between 6 and 127 per project here), because `gopls` answers for all of them at once.
+- Callers in chi's `_examples/` are not checked, because `gopls` doesn't load it. Functions only built with a tag that isn't set are left out.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.
 
-The language server isn't always right. rust-analyzer skips code for other platforms, so callers in ripgrep's Unix-only tests count as wrong here. The projects' npm dependencies aren't installed, which hides some references from the TypeScript server. All of these count against `impact`.
+The language server isn't always right. rust-analyzer skips code for other platforms, so callers in ripgrep's Unix-only tests count as wrong here. `gopls` does the same with files for other platforms and build tags. The projects' npm dependencies aren't installed, which hides some references from the TypeScript server. All of these count against `impact`.

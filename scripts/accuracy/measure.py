@@ -26,10 +26,12 @@ SERVERS = {
     "pyright": ["pyright-langserver", "--stdio"],
     "typescript": ["typescript-language-server", "--stdio"],
     "rust-analyzer": ["rust-analyzer"],
+    "gopls": ["gopls"],
 }
 LANGUAGES = {
     ".py": "python",
     ".rs": "rust",
+    ".go": "go",
     ".ts": "typescript",
     ".tsx": "typescriptreact",
     ".js": "javascript",
@@ -159,16 +161,20 @@ class LanguageServer:
         }
         self.send({"method": "textDocument/didOpen", "params": {"textDocument": document}})
 
+    def ask(self, method, file, line, column, **more):
+        self.open(file)
+        document = {"uri": (self.root / file).as_uri()}
+        position = {"line": line, "character": column}
+        return self.request(method, {"textDocument": document, "position": position, **more})
+
+    def is_interchangeable(self, file, line, column):
+        """Whether a method implements an interface's, or is one that others implement."""
+        return bool(self.ask("textDocument/implementation", file, line, column))
+
     def references(self, file, line, column):
         """Every (file, 1-based line) in the project that refers to what is at a position."""
-        self.open(file)
-        found = self.request(
-            "textDocument/references",
-            {
-                "textDocument": {"uri": (self.root / file).as_uri()},
-                "position": {"line": line, "character": column},
-                "context": {"includeDeclaration": False},
-            },
+        found = self.ask(
+            "textDocument/references", file, line, column, context={"includeDeclaration": False}
         )
         references = []
         for reference in found or []:
@@ -211,9 +217,10 @@ class Project:
             if symbol.kind == '"Function"' and not is_test:
                 self.functions.append(symbol)
         self.callers = collections.defaultdict(dict)
-        # Import edges say a file loads another, not that anything in it is used.
+        # Import edges say a file loads another, not that anything in it is used. A method
+        # implementing an interface's doesn't call it either.
         for source, target, confidence in connection.execute(
-            "SELECT from_id, to_id, confidence FROM edges WHERE kind != '\"Imports\"'"
+            "SELECT from_id, to_id, confidence FROM edges WHERE kind NOT IN ('\"Imports\"', '\"Implements\"')"
         ):
             if source != target and source in self.symbols:
                 # Two calls can tie the same caller with different certainty.
@@ -273,6 +280,8 @@ class Project:
 
     def is_import(self, file, line):
         """Whether a line is part of an import, or of a re-export, however many lines long."""
+        if file.endswith(".go"):
+            return False  # Go imports packages, never what is in them.
         lines = self.lines(file)
         for number in range(line - 1, max(-1, line - 60), -1):
             text = lines[number].strip()
@@ -292,6 +301,11 @@ class Project:
 
         Language servers list those as references. Nothing there uses the function.
         """
+        if file.endswith(".go"):
+            return any(
+                symbol.line == line and name_of(symbol.path) == name
+                for symbol in self.by_file.get(file, [])
+            )
         text = self.lines(file)[line - 1]
         name = re.escape(name)
         modifiers = (
@@ -335,7 +349,9 @@ class Score:
         listed = project.callers[function.id]
         uses = []
         for file, line in references:
-            comment = project.lines(file)[line - 1].lstrip().startswith(("//", "*"))
+            # `*` continues a block comment, but starts an assignment in Go: `*list = more()`.
+            marks = "//" if file.endswith(".go") else ("//", "*")
+            comment = project.lines(file)[line - 1].lstrip().startswith(marks)
             if (
                 not comment
                 and not project.is_import(file, line)
@@ -423,12 +439,25 @@ def measure(name, settings, args):
                 or short == "__init__"
                 or not re.fullmatch(r"[A-Za-z_]\w*", short)
                 or project.is_in_macro(function)
+                or (settings["server"] == "gopls" and not function.file.endswith(".go"))
             ):
                 continue
             position = project.declaration(function)
             if position is None:
                 continue
-            references = server.references(function.file, *position)
+            try:
+                declaration = project.lines(function.file)[function.line - 1]
+                is_method = not re.match(r"func\s+\w", declaration)
+                if settings["server"] == "gopls" and is_method:
+                    if server.is_interchangeable(function.file, *position):
+                        score.families += 1
+                        continue
+                references = server.references(function.file, *position)
+            except RuntimeError as error:
+                if settings["server"] != "gopls" or "no package metadata" not in str(error):
+                    raise
+                score.unanswered += 1  # Only built with a tag that isn't set.
+                continue
             if settings["server"] == "typescript" and any(
                 project.is_declaration(short, file, line)
                 and not (file == function.file and function.line <= line <= function.end_line)
@@ -446,7 +475,9 @@ def measure(name, settings, args):
     cells += [percent(score.right[tier], score.listed[tier]) for tier in TIERS]
     print("| " + " | ".join(cells) + " |", flush=True)
     if score.families:
-        print(f"{name}: skipped {score.families} overriding methods", file=sys.stderr)
+        print(f"{name}: skipped {score.families} overriding or implementing methods", file=sys.stderr)
+    if score.unanswered:
+        print(f"{name}: skipped {score.unanswered} functions not in the build", file=sys.stderr)
     for title, found in (("missed", score.misses), ("wrong exact", score.wrong)):
         for line in random.Random(0).sample(found, min(args.show, len(found))):
             print(f"  {title}: {line}", file=sys.stderr)

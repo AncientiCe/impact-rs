@@ -29,5 +29,31 @@
     "commit": "6627d33b94464b7393b243dc6ed6d928e4a2e4e7",
     "server": "rust-analyzer",
     "not_loaded": ["examples/", "axum-macros/tests/"]
+  },
+  "cobra": {
+    "url": "https://github.com/spf13/cobra",
+    "commit": "7e347144575b042e329f09a3d14110197f6d293a",
+    "server": "gopls"
+  },
+  "gin": {
+    "url": "https://github.com/gin-gonic/gin",
+    "commit": "fb80bbdcf8d22f4e2fdc49adaae49ea2b58509f7",
+    "server": "gopls"
+  },
+  "caddy": {
+    "url": "https://github.com/caddyserver/caddy",
+    "commit": "5e8b49ad6fd12e6509f48b92b66b8c1416917f09",
+    "server": "gopls"
+  },
+  "chi": {
+    "url": "https://github.com/go-chi/chi",
+    "commit": "7a71d40988a63728d8a700c0667325ed29fd3933",
+    "server": "gopls",
+    "not_loaded": ["_examples/"]
+  },
+  "hugo": {
+    "url": "https://github.com/gohugoio/hugo",
+    "commit": "d15d5cb464d7c656f1c7e379dc2c15624222cc54",
+    "server": "gopls"
   }
 }

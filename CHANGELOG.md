@@ -7,7 +7,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 ### Added
 
 - The GitHub Action has a `v1` tag: `uses: AncientiCe/impact-rs@v1`.
-- `scripts/accuracy` measures `impact` against language servers on six open-source projects.
+- `scripts/accuracy` measures `impact` against language servers on eleven open-source
+  projects.
 - Go: a function or method used as a value (`Run: serve`, `mux.Handle("/", s.handle)`) is
   now a dependent, also in a package-level variable.
 - Go: an interface that embeds others is linked to the types implementing it, and a type
