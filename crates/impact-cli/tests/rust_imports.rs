@@ -70,7 +70,7 @@ fn method_call_on_an_untyped_receiver_is_never_exact() {
     let report = query(cache_dir.path(), "src/basket.rs", None);
     assert_eq!(
         direct(&report),
-        vec![("words::count_words".to_string(), "Probable".to_string())]
+        vec![("words::count_words".to_string(), "Heuristic".to_string())]
     );
 
     let filtered = query(cache_dir.path(), "src/basket.rs", Some("exact"));

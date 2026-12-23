@@ -29,7 +29,10 @@ use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGra
 pub struct Resolver<'g> {
     by_qualified_path: HashMap<&'g str, NodeId>,
     by_last_two_segments: HashMap<String, Vec<NodeId>>,
-    by_short_name: HashMap<&'g str, Vec<(&'g str, NodeId)>>,
+    by_short_name: HashMap<&'g str, Vec<Candidate<'g>>>,
+    /// Every type and trait, by qualified path — what tells a method from a free function.
+    types: HashSet<&'g str>,
+    paths: HashMap<NodeId, &'g str>,
     /// Nodes an adapter marked `is_generated` (see `SymbolDecl::is_generated`) — consulted
     /// only by `in_module`, to keep a generated mock sitting beside its real
     /// implementation from diluting the real one's confidence on a package-scoped call.
@@ -55,9 +58,20 @@ pub struct Resolver<'g> {
     /// time. Keying by segment narrows that scan to the files whose path shares the
     /// import's last segment.
     module_scopes_by_segment: HashMap<&'g str, Vec<(Vec<&'g str>, NodeId)>>,
-    /// Re-exports the adapter reported (see `Reexports`) — consulted by `resolve_ref` when
-    /// an imported module holds no symbol of the requested name itself.
-    reexports: std::rc::Rc<Reexports>,
+    /// Re-exports (see `Reexports`) and class bases the adapters reported — consulted by
+    /// `resolve_ref` when a module or a type holds no symbol of the requested name itself.
+    evidence: Evidence,
+    /// The types directly extending each type — `Evidence::bases` resolved and turned
+    /// around, built on first use because resolving a base needs the finished resolver.
+    subtypes: std::cell::OnceCell<HashMap<NodeId, Vec<NodeId>>>,
+}
+
+/// One symbol sharing a short name with others.
+struct Candidate<'g> {
+    path: &'g str,
+    segments: Vec<&'g str>,
+    id: NodeId,
+    kind: NodeKind,
 }
 
 /// One `export { name } from './origin'` / `export * from './origin'` in a barrel file.
@@ -68,11 +82,48 @@ struct Reexport {
     /// The name the barrel exports, or `*` for every name `module` exports.
     name: String,
     /// What `module` calls it: the same as `name` unless the barrel renames it, `None` for
-    /// `*` (whatever was asked for). `default` means the module's default export.
+    /// `*` (whatever was asked for). `default` means the module's default export, and `*`
+    /// the module itself (`export * as core from './core'`, `pub use grep_printer as
+    /// printer`): `name` is a namespace holding everything `module` does.
     origin: Option<String>,
     /// The module the name is re-exported from.
     module: String,
 }
+
+/// What each class extends, by the class's own qualified path: the base's name, and where
+/// the class's file says that name comes from (see `EdgeKind::Extends`).
+type Bases = HashMap<String, Vec<(String, RefTarget)>>;
+
+fn bases_from_refs(refs: &[RefDecl]) -> Bases {
+    let mut bases = Bases::new();
+    for r in refs.iter().filter(|r| r.kind == EdgeKind::Extends) {
+        bases
+            .entry(r.from_qualified_path.clone())
+            .or_default()
+            .push((r.to_name.clone(), r.to_target.clone()));
+    }
+    bases
+}
+
+/// What the linker learned from the whole project's references before resolving any of
+/// them, shared by every scope's resolver.
+#[derive(Default, Clone)]
+struct Evidence {
+    reexports: std::rc::Rc<Reexports>,
+    bases: std::rc::Rc<Bases>,
+}
+
+/// What an adapter calls the crate root when a file's path alone doesn't show where the
+/// crate starts (see `Resolver::at_crate_root`).
+const UNKNOWN_CRATE_ROOT: &str = "crate";
+
+/// How many re-exports one name is followed through before giving up. Real chains are a
+/// handful long.
+const MAX_REEXPORT_STEPS: usize = 32;
+
+/// The method names that build an instance. A class that declares none still has one, so a
+/// construction that finds none is not a call to some other class's.
+const CONSTRUCTORS: &[&str] = &["constructor", "__init__"];
 
 /// The re-exports found among a project's references, indexed by each segment of the
 /// barrel's path so an import's lookup only scans barrels that could be its target.
@@ -88,7 +139,9 @@ struct Reexports {
 }
 
 impl Reexports {
-    fn from_refs(refs: &[RefDecl]) -> Self {
+    /// `locate` says where a module named in the barrel at `file`'s module path really
+    /// lives, for a re-export of another package (see `Packages::rewrite`).
+    fn from_refs(refs: &[RefDecl], locate: impl Fn(&str, &RefDecl) -> Option<String>) -> Self {
         let mut found = Self::default();
         for r in refs {
             let RefTarget::Module(module) = &r.to_target else {
@@ -126,10 +179,37 @@ impl Reexports {
                 barrel,
                 name: name.to_string(),
                 origin: origin.map(str::to_string),
-                module: module.clone(),
+                module: locate(owner, r).unwrap_or_else(|| module.clone()),
             });
         }
         found
+    }
+
+    /// Whether the file `module` names (or its `index`) re-exports anything.
+    fn has_barrel(&self, module: &str) -> bool {
+        let wanted: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
+        wanted
+            .last()
+            .and_then(|last| self.by_segment.get(*last))
+            .is_some_and(|found| {
+                found
+                    .iter()
+                    .any(|&i| is_barrel_of(&self.all[i].barrel, &wanted))
+            })
+    }
+
+    /// The module `barrel` exposes as the namespace `name`.
+    fn namespace(&self, barrel: &[&str], name: &str) -> Option<&str> {
+        self.by_segment
+            .get(*barrel.last()?)?
+            .iter()
+            .map(|&i| &self.all[i])
+            .find(|r| {
+                r.name == name
+                    && r.origin.as_deref() == Some("*")
+                    && is_barrel_of(&r.barrel, barrel)
+            })
+            .map(|r| r.module.as_str())
     }
 
     /// Whether the file `module` names exports some other symbol under `name`
@@ -141,7 +221,9 @@ impl Reexports {
         };
         candidates.iter().map(|&i| &self.all[i]).any(|r| {
             r.name == name
-                && r.origin.as_deref().is_some_and(|origin| origin != name)
+                && r.origin
+                    .as_deref()
+                    .is_some_and(|origin| origin != name && origin != "*")
                 && r.barrel
                     .iter()
                     .map(String::as_str)
@@ -159,12 +241,14 @@ impl<'g> Resolver<'g> {
     /// a call site from resolving into a different language than the one it was written in.
     fn build_where(
         graph: &'g SymbolGraph,
-        reexports: std::rc::Rc<Reexports>,
+        evidence: Evidence,
         keep: impl Fn(&Node) -> bool,
     ) -> Self {
         let mut by_qualified_path = HashMap::new();
         let mut by_last_two_segments: HashMap<String, Vec<NodeId>> = HashMap::new();
-        let mut by_short_name: HashMap<&str, Vec<(&str, NodeId)>> = HashMap::new();
+        let mut by_short_name: HashMap<&str, Vec<Candidate>> = HashMap::new();
+        let mut types = HashSet::new();
+        let mut paths = HashMap::new();
         let mut generated = std::collections::HashSet::new();
         let mut abstract_ = std::collections::HashSet::new();
         let mut default_exports = Vec::new();
@@ -196,6 +280,7 @@ impl<'g> Resolver<'g> {
             // site's name can match, so only a reference aimed at it on purpose — a
             // top-level call's `from`, an import — ever resolves to one.
             by_qualified_path.insert(node.qualified_path.as_str(), node.id.clone());
+            paths.insert(node.id.clone(), node.qualified_path.as_str());
 
             let segments: Vec<&str> = node.qualified_path.split("::").collect();
             if segments.len() >= 2 {
@@ -210,18 +295,29 @@ impl<'g> Resolver<'g> {
             by_short_name
                 .entry(short_name)
                 .or_default()
-                .push((node.qualified_path.as_str(), node.id.clone()));
+                .push(Candidate {
+                    path: node.qualified_path.as_str(),
+                    segments,
+                    id: node.id.clone(),
+                    kind: node.kind,
+                });
+            if matches!(node.kind, NodeKind::Type | NodeKind::Trait) {
+                types.insert(node.qualified_path.as_str());
+            }
         }
 
         Self {
             by_qualified_path,
             by_last_two_segments,
             by_short_name,
+            types,
+            paths,
             generated,
             abstract_,
             default_exports,
             module_scopes_by_segment,
-            reexports,
+            evidence,
+            subtypes: std::cell::OnceCell::new(),
         }
     }
 
@@ -243,10 +339,7 @@ impl<'g> Resolver<'g> {
             } else {
                 Confidence::Heuristic
             };
-            (
-                matches.iter().map(|(_, id)| id.clone()).collect(),
-                confidence,
-            )
+            (matches.iter().map(|c| c.id.clone()).collect(), confidence)
         })
     }
 
@@ -261,30 +354,7 @@ impl<'g> Resolver<'g> {
     /// only `Module` can produce `Exact`.
     pub fn resolve_ref(&self, r: &RefDecl) -> Option<(Vec<NodeId>, Confidence)> {
         match &r.to_target {
-            // An empty module is the project root as its own scope, which carries no more
-            // information than the name itself — resolve it structurally.
-            RefTarget::Module(module) if module.is_empty() => self.resolve(&r.to_name),
-            RefTarget::Module(module) => {
-                // Inside the file a name was declared in, it means that declaration; only
-                // an importer sees the file's export list (`export { scheduled as inner }`).
-                let ids = if within_module(&r.from_qualified_path, module) {
-                    self.declared_in(module, &r.to_name, &mut Vec::new())
-                } else {
-                    self.exported_from(module, &r.to_name, &mut Vec::new())
-                };
-                if ids.is_empty() {
-                    // The import resolved somewhere outside this project (a dependency, a
-                    // standard-library module). Dropping the edge is right: inventing a
-                    // same-named local match is exactly the false positive this fixes.
-                    return None;
-                }
-                let confidence = if ids.len() == 1 {
-                    Confidence::Exact
-                } else {
-                    Confidence::Probable
-                };
-                Some((ids, confidence))
-            }
+            RefTarget::Module(module) => self.resolve_in_module(r, module),
             // A default import's local name carries no information about what the target
             // is actually called there (unlike `Module`, where the name is an import or
             // same-file declaration the file itself wrote) — so this ignores `r.to_name`
@@ -308,8 +378,286 @@ impl<'g> Resolver<'g> {
                 let (ids, confidence) = self.resolve(&r.to_name)?;
                 Some((ids, confidence.weaker(Confidence::Probable)))
             }
+            RefTarget::Builtin => {
+                let (ids, _) = self.resolve(&r.to_name)?;
+                Some((ids, Confidence::Heuristic))
+            }
+            RefTarget::Member | RefTarget::Property => {
+                let ids: Vec<NodeId> = self
+                    .by_short_name
+                    .get(r.to_name.as_str())?
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Field && self.is_member(c))
+                    .map(|c| c.id.clone())
+                    .collect();
+                match ids.len() {
+                    0 => None,
+                    1 if r.to_target == RefTarget::Member => Some((ids, Confidence::Probable)),
+                    _ => Some((ids, Confidence::Heuristic)),
+                }
+            }
             RefTarget::Unscoped => self.resolve(&r.to_name),
         }
+    }
+
+    /// `resolve_ref` for a name the adapter tied to a module.
+    ///
+    /// A name found nowhere under its module is one the import brought in from outside this
+    /// project (a dependency, a standard-library module). Dropping the edge is right:
+    /// inventing a same-named local match is exactly the false positive this avoids.
+    fn resolve_in_module(&self, r: &RefDecl, module: &str) -> Option<(Vec<NodeId>, Confidence)> {
+        let rooted = match module.strip_prefix(UNKNOWN_CRATE_ROOT) {
+            Some(rest) if rest.is_empty() || rest.starts_with("::") => {
+                Some(self.at_crate_root(r, rest)?)
+            }
+            _ => None,
+        };
+        let module = rooted.as_deref().unwrap_or(module);
+        let (name, free_only) = match r.to_name.strip_prefix("::") {
+            Some(name) => (name, true),
+            None => (r.to_name.as_str(), false),
+        };
+        // An empty module is the project root as its own scope, which carries no more
+        // information than the name itself — resolve it structurally.
+        if module.is_empty() && !name.contains("::") {
+            return self.resolve(name);
+        }
+        let graded = |ids: Vec<NodeId>| {
+            let confidence = if ids.len() == 1 {
+                Confidence::Exact
+            } else {
+                Confidence::Probable
+            };
+            Some((ids, confidence))
+        };
+        let from = r.from_qualified_path.as_str();
+        let ids = self.under_module(from, module, name);
+        if free_only {
+            let free = self.without_members(&ids);
+            if !free.is_empty() {
+                return graded(free);
+            }
+        }
+        if !ids.is_empty() {
+            return graded(ids);
+        }
+
+        let (owner, member) = name.rsplit_once("::")?;
+        let owners = self.under_module(from, module, owner);
+        let inherited = self.inherited(&owners, member);
+        if !inherited.is_empty() {
+            return graded(inherited);
+        }
+        if CONSTRUCTORS.contains(&member) {
+            return None;
+        }
+        // The type is this project's but declares its members somewhere else: a Rust
+        // `impl` in another module than the type.
+        // Or it isn't this project's at all, and the project adds the method to it (an
+        // extension trait's `impl RequestExt for http::Request`), which nothing but the
+        // type's name says.
+        let type_name = owner.rsplit("::").next().unwrap_or(owner);
+        if let Some(ids) = self
+            .by_last_two_segments
+            .get(&format!("{type_name}::{member}"))
+        {
+            let confidence = match ids.len() {
+                1 if !owners.is_empty() => Confidence::Probable,
+                _ => Confidence::Heuristic,
+            };
+            return Some((ids.clone(), confidence));
+        }
+        // The type has no such member that can be seen: an alias of another type, a trait's
+        // provided method, a wrapper's own (`self.items.push()` on a `Vec<Item>`). Only
+        // the name is left, and only the module to look in.
+        let ids = self.under_module(from, module, member);
+        if !ids.is_empty() {
+            return Some((ids, Confidence::Heuristic));
+        }
+        // An imported value rather than a type (`current_app.ensure_sync()`): it is this
+        // project's, but what it holds isn't stated where it was imported from.
+        let is_value = !owners.is_empty() && !self.any_type(&owners);
+        let candidates = self.by_short_name.get(member).filter(|_| is_value)?;
+        Some((
+            candidates.iter().map(|c| c.id.clone()).collect(),
+            Confidence::Heuristic,
+        ))
+    }
+
+    /// The module `crate{rest}` means to the code `r` sits in, when the adapter couldn't
+    /// tell where the crate starts: the nearest directory above it that holds the name.
+    fn at_crate_root(&self, r: &RefDecl, rest: &str) -> Option<String> {
+        let from = r.from_qualified_path.as_str();
+        let name = r.to_name.trim_start_matches("::");
+        let head = name.split("::").next().unwrap_or(name);
+        let segments: Vec<&str> = from.split("::").collect();
+        (0..segments.len())
+            .rev()
+            .map(|depth| format!("{}{rest}", segments[..depth].join("::")))
+            .map(|module| module.trim_start_matches("::").to_string())
+            .find(|module| {
+                !self.under_module(from, module, name).is_empty()
+                    || !self.under_module(from, module, head).is_empty()
+            })
+    }
+
+    /// What `name` means under `module` to the code at `from`. Inside the file a name was
+    /// declared in, it means that declaration; only an importer sees the file's export
+    /// list (`export { scheduled as inner }`).
+    fn under_module(&self, from: &str, module: &str, name: &str) -> Vec<NodeId> {
+        if module.is_empty() {
+            return self.in_module(module, name);
+        }
+        if within_module(from, module) {
+            self.declared_in(module, name, &mut Vec::new())
+        } else {
+            self.exported_from(module, name, &mut Vec::new())
+        }
+    }
+
+    /// Whether `candidate` is declared inside a type.
+    fn is_member(&self, candidate: &Candidate) -> bool {
+        candidate
+            .path
+            .rsplit_once("::")
+            .is_some_and(|(owner, _)| self.types.contains(owner))
+    }
+
+    fn without_members(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        ids.iter()
+            .filter(|id| {
+                self.path_of(id)
+                    .and_then(|path| path.rsplit_once("::"))
+                    .is_none_or(|(owner, _)| !self.types.contains(owner))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn any_type(&self, ids: &[NodeId]) -> bool {
+        ids.iter()
+            .filter_map(|id| self.path_of(id))
+            .any(|path| self.types.contains(path))
+    }
+
+    fn path_of(&self, id: &NodeId) -> Option<&'g str> {
+        self.paths.get(id).copied()
+    }
+
+    /// `member` as the types in `owners` get it from what they extend, nearest first: the
+    /// first ancestor declaring it ends the search along its own line.
+    fn inherited(&self, owners: &[NodeId], member: &str) -> Vec<NodeId> {
+        let mut found: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = owners.iter().cloned().collect();
+        let mut stack = owners.to_vec();
+        while let Some(owner) = stack.pop() {
+            let Some(path) = self.path_of(&owner) else {
+                continue;
+            };
+            let Some(bases) = self.evidence.bases.get(path) else {
+                continue;
+            };
+            for (name, target) in bases {
+                for base in self.base_ids(path, name, target) {
+                    let declared = self.path_of(&base).and_then(|p| {
+                        self.by_qualified_path
+                            .get(format!("{p}::{member}").as_str())
+                    });
+                    match declared {
+                        Some(id) if !found.contains(id) => found.push(id.clone()),
+                        Some(_) => {}
+                        None => {
+                            if seen.insert(base.clone()) {
+                                stack.push(base);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The symbol a reference made at `path` belongs to: `path` itself, or, when that is
+    /// nothing an adapter indexed (a closure bound to a local inside a test block), the
+    /// nearest thing around it, down to the module.
+    fn enclosing_symbol(&self, path: &str) -> Vec<NodeId> {
+        if let Some((ids, _)) = self.resolve(path) {
+            return ids;
+        }
+        let mut around = path;
+        while let Some((outer, _)) = around.rsplit_once("::") {
+            let found = self
+                .by_qualified_path
+                .get(outer)
+                .or_else(|| {
+                    self.by_qualified_path
+                        .get(format!("{outer}::{MODULE_SCOPE}").as_str())
+                })
+                .cloned();
+            if let Some(id) = found {
+                return vec![id];
+            }
+            around = outer;
+        }
+        Vec::new()
+    }
+
+    /// The types a base named `name` in the declaration of the type at `path` stands for.
+    fn base_ids(&self, path: &str, name: &str, target: &RefTarget) -> Vec<NodeId> {
+        match target {
+            RefTarget::Module(module) => self.under_module(path, module, name),
+            RefTarget::ModuleDefault(module) => self.in_module_default(module),
+            _ => Vec::new(),
+        }
+    }
+
+    fn subtypes(&self) -> &HashMap<NodeId, Vec<NodeId>> {
+        self.subtypes.get_or_init(|| {
+            let mut found: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for (path, bases) in self.evidence.bases.iter() {
+                let Some(id) = self.by_qualified_path.get(path.as_str()) else {
+                    continue;
+                };
+                for (name, target) in bases {
+                    for base in self.base_ids(path, name, target) {
+                        found.entry(base).or_default().push(id.clone());
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    /// The methods that may run instead when `r` calls a member of a type others extend:
+    /// `router.match()` on an interface runs whichever implementation it was given.
+    fn overriding(&self, r: &RefDecl) -> Vec<NodeId> {
+        let RefTarget::Module(module) = &r.to_target else {
+            return Vec::new();
+        };
+        let Some((owner, member)) = r.to_name.trim_start_matches("::").rsplit_once("::") else {
+            return Vec::new();
+        };
+        if self.evidence.bases.is_empty() || CONSTRUCTORS.contains(&member) {
+            return Vec::new();
+        }
+        let mut stack = self.under_module(&r.from_qualified_path, module, owner);
+        let mut seen: HashSet<NodeId> = stack.iter().cloned().collect();
+        let mut found = Vec::new();
+        while let Some(id) = stack.pop() {
+            for subtype in self.subtypes().get(&id).into_iter().flatten() {
+                if !seen.insert(subtype.clone()) {
+                    continue;
+                }
+                let own = self.path_of(subtype).and_then(|path| {
+                    self.by_qualified_path
+                        .get(format!("{path}::{member}").as_str())
+                });
+                found.extend(own.cloned());
+                stack.push(subtype.clone());
+            }
+        }
+        found
     }
 
     /// Every symbol named `name` that lives under `module`, where "under" means the
@@ -339,13 +687,12 @@ impl<'g> Resolver<'g> {
         let wanted: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
         let matched: Vec<NodeId> = candidates
             .iter()
-            .filter(|(path, _)| {
-                let segments: Vec<&str> = path.split("::").collect();
+            .filter(|c| {
                 // `name` ends the path; the module has to sit in front of it.
-                segments.ends_with(&named)
-                    && contains_run(&segments[..segments.len() - named.len()], &wanted)
+                c.segments.ends_with(&named)
+                    && contains_run(&c.segments[..c.segments.len() - named.len()], &wanted)
             })
-            .map(|(_, id)| id.clone())
+            .map(|c| c.id.clone())
             .collect();
 
         // A generated mock living in the same package as the real implementation it
@@ -384,7 +731,7 @@ impl<'g> Resolver<'g> {
         name: &str,
         seen: &mut Vec<(String, String)>,
     ) -> Vec<NodeId> {
-        if name != MODULE_SCOPE && self.reexports.renames(module, name) {
+        if name != MODULE_SCOPE && self.evidence.reexports.renames(module, name) {
             return self.in_module_via_reexports(module, name, seen);
         }
         self.declared_in(module, name, seen)
@@ -397,11 +744,79 @@ impl<'g> Resolver<'g> {
         name: &str,
         seen: &mut Vec<(String, String)>,
     ) -> Vec<NodeId> {
+        if name == MODULE_SCOPE {
+            return self.in_module(module, name);
+        }
+        // The file the module names comes first: what it declares, then what it passes
+        // through. Only then does the module count as a directory, holding whatever sits
+        // anywhere below it.
+        let declared = |path: String| self.by_qualified_path.get(path.as_str()).cloned();
+        if let Some(id) = declared(format!("{module}::{name}"))
+            .or_else(|| declared(format!("{module}::index::{name}")))
+        {
+            return vec![id];
+        }
+        if self.evidence.reexports.has_barrel(module) {
+            let ids = self.in_module_via_reexports(module, name, seen);
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
         let ids = self.in_module(module, name);
-        if !ids.is_empty() || name == MODULE_SCOPE {
+        if !ids.is_empty() {
             return ids;
         }
-        self.in_module_via_reexports(module, name, seen)
+        let ids = self.in_module_via_reexports(module, name, seen);
+        if !ids.is_empty() {
+            return ids;
+        }
+        self.through_namespace(module, name, seen)
+    }
+
+    /// `name` under a module path that goes through a namespace some barrel makes up:
+    /// `grep::printer::color`, where `grep` says `pub use grep_printer as printer`.
+    fn through_namespace(
+        &self,
+        module: &str,
+        name: &str,
+        seen: &mut Vec<(String, String)>,
+    ) -> Vec<NodeId> {
+        // A namespace can lead back into itself (a crate re-exporting a module that globs
+        // the crate), each round making the path longer, so no pair ever repeats.
+        if seen.len() >= MAX_REEXPORT_STEPS {
+            return Vec::new();
+        }
+        // `ns.print()`, where the barrel says `export * as ns from './printer'`.
+        if let Some((head, rest)) = name.split_once("::") {
+            let barrel: Vec<&str> = module.split("::").collect();
+            if let Some(target) = self.evidence.reexports.namespace(&barrel, head) {
+                let key = (target.to_string(), rest.to_string());
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    return self.exported_from(target, rest, seen);
+                }
+            }
+        }
+        let segments: Vec<&str> = module.split("::").collect();
+        for at in 1..segments.len() {
+            let barrel = &segments[..at];
+            let Some(namespace) = self.evidence.reexports.namespace(barrel, segments[at]) else {
+                continue;
+            };
+            let mut target = vec![namespace];
+            target.extend(&segments[at + 1..]);
+            let target = target.join("::");
+            let key = (target.clone(), name.to_string());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let ids = self.exported_from(&target, name, seen);
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+        Vec::new()
     }
 
     /// `in_module`'s answer when `module` is a barrel: the symbols `name` resolves to
@@ -417,28 +832,36 @@ impl<'g> Resolver<'g> {
         let wanted: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
         let Some(candidates) = wanted
             .last()
-            .and_then(|last| self.reexports.by_segment.get(*last))
+            .and_then(|last| self.evidence.reexports.by_segment.get(*last))
         else {
             return Vec::new();
         };
         let key = (module.to_string(), name.to_string());
-        if seen.contains(&key) {
+        if seen.len() >= MAX_REEXPORT_STEPS || seen.contains(&key) {
             return Vec::new();
         }
         seen.push(key);
+
+        // A barrel passes a type through under its own name, its members with it:
+        // `Body::empty` goes wherever `Body` does.
+        let (head, member) = match name.split_once("::") {
+            Some((head, member)) => (head, Some(member)),
+            None => (name, None),
+        };
 
         // A barrel indexed under exactly `module` is the one the import loads; failing
         // that, the same segment containment `module_scope` uses (`./lib` meaning
         // `lib/index.ts`).
         let matching: Vec<&Reexport> = candidates
             .iter()
-            .map(|&i| &self.reexports.all[i])
-            .filter(|r| r.name == name || (r.name == "*" && name != "default"))
+            .map(|&i| &self.evidence.reexports.all[i])
+            .filter(|r| r.name == head || (r.name == "*" && name != "default"))
+            .filter(|r| r.origin.as_deref() != Some("*"))
             .collect();
         let barrel_is = |r: &Reexport, exact: bool| {
             let segments: Vec<&str> = r.barrel.iter().map(String::as_str).collect();
             if exact {
-                segments == wanted
+                is_barrel_of(&r.barrel, &wanted)
             } else {
                 contains_run(&segments, &wanted)
             }
@@ -457,7 +880,12 @@ impl<'g> Resolver<'g> {
 
         let mut found = Vec::new();
         for reexport in barrels {
-            let origin = reexport.origin.as_deref().unwrap_or(name);
+            let origin = match (reexport.origin.as_deref(), member) {
+                (Some(origin), Some(member)) => format!("{origin}::{member}"),
+                (Some(origin), None) => origin.to_string(),
+                (None, _) => name.to_string(),
+            };
+            let origin = origin.as_str();
             let ids = if origin == "default" {
                 let ids = self.in_module_default(&reexport.module);
                 if ids.is_empty() {
@@ -509,6 +937,25 @@ impl<'g> Resolver<'g> {
     /// test but never matching on name, since a default import's local alias isn't
     /// evidence of the target's own name the way a named import's is.
     fn in_module_default(&self, module: &str) -> Vec<NodeId> {
+        // The file itself has been indexed: whether it has a default export is settled, and
+        // the ones below its directory are other modules'.
+        let own = |path: &str| {
+            self.default_exports
+                .iter()
+                .find(|(p, _)| p.rsplit_once("::").is_some_and(|(owner, _)| owner == path))
+                .map(|(_, id)| id.clone())
+        };
+        for file in [module.to_string(), format!("{module}::index")] {
+            if let Some(id) = own(&file) {
+                return vec![id];
+            }
+            if self
+                .by_qualified_path
+                .contains_key(format!("{file}::{MODULE_SCOPE}").as_str())
+            {
+                return Vec::new();
+            }
+        }
         let wanted: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
         self.default_exports
             .iter()
@@ -522,6 +969,14 @@ impl<'g> Resolver<'g> {
             .map(|(_, id)| id.clone())
             .collect()
     }
+}
+
+/// Whether the file at `barrel` is the one an import of `module` loads: the module's own
+/// file, or the `index` file of the directory it names.
+fn is_barrel_of(barrel: &[String], module: &[&str]) -> bool {
+    let own = barrel.iter().map(String::as_str);
+    own.clone().eq(module.iter().copied())
+        || own.eq(module.iter().copied().chain(std::iter::once("index")))
 }
 
 /// Whether `path` is a symbol of `module` itself: `module`'s segments start it.
@@ -616,6 +1071,16 @@ impl<'p> Packages<'p> {
             .map(|(i, _)| i)
     }
 
+    /// The package whose library holds `module` — a path under its `module_root`.
+    fn owner_of_module(&self, module: &str) -> Option<usize> {
+        self.packages
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, p))| within_module(module, &p.module_root))
+            .max_by_key(|(_, (_, p))| p.module_root.len())
+            .map(|(i, _)| i)
+    }
+
     /// `r` with an import of a package rewritten to where that package's symbols are
     /// indexed, when `r` names one this package can see by its import name — or `r`
     /// unchanged. `use wire_protocol::codec::X` gives `Module("wire_protocol::codec")`,
@@ -624,13 +1089,19 @@ impl<'p> Packages<'p> {
     fn rewrite(&self, package: usize, r: &RefDecl) -> Option<RefDecl> {
         let module = match &r.to_target {
             RefTarget::Module(m) | RefTarget::ModuleDefault(m) => m,
-            RefTarget::Opaque | RefTarget::Unscoped => return None,
+            _ => return None,
         };
         let (first, rest) = match module.split_once("::") {
             Some((first, rest)) => (first, Some(rest)),
             None => (module.as_str(), None),
         };
         let (language, own) = self.packages[package];
+        // Already a path into this package's own symbols. A crate `axum` living in a
+        // folder `axum/` has every path of its own start with its import name, which
+        // reads the same as an import of it.
+        if !own.module_root.is_empty() && within_module(module, &own.module_root) {
+            return None;
+        }
         let target = if own.import_name == first {
             own
         } else {
@@ -770,8 +1241,17 @@ pub fn link(
     packages: &[(String, PackageDecl)],
 ) -> Vec<Edge> {
     let resolver = Resolver::build(graph);
-    let reexports = std::rc::Rc::new(Reexports::from_refs(refs));
     let packages = Packages::new(packages);
+    let evidence = Evidence {
+        reexports: std::rc::Rc::new(Reexports::from_refs(refs, |barrel, r| {
+            let package = packages.owner_of_module(barrel)?;
+            match packages.rewrite(package, r)?.to_target {
+                RefTarget::Module(module) => Some(module),
+                _ => None,
+            }
+        })),
+        bases: std::rc::Rc::new(bases_from_refs(refs)),
+    };
     let owners: HashMap<&NodeId, (&str, Option<usize>)> = graph
         .nodes()
         .map(|n| {
@@ -782,10 +1262,13 @@ pub fn link(
     let mut by_scope: HashMap<(&str, Option<usize>, bool), Resolver> = HashMap::new();
     let mut edges = Vec::new();
 
+    // A function that calls the same thing twice depends on it once.
+    let mut seen_refs = HashSet::new();
     for r in refs {
-        let Some((from_ids, _)) = resolver.resolve(&r.from_qualified_path) else {
+        if !seen_refs.insert((&r.from_qualified_path, &r.to_name, r.kind, &r.to_target)) {
             continue;
-        };
+        }
+        let from_ids = resolver.enclosing_symbol(&r.from_qualified_path);
         for from_id in &from_ids {
             let (language, package) = owners.get(from_id).copied().unwrap_or_default();
             let rewritten = package.and_then(|p| packages.rewrite(p, r));
@@ -812,7 +1295,7 @@ pub fn link(
                             &packages.visible[p]
                         }
                     });
-                    Resolver::build_where(graph, reexports.clone(), |n| {
+                    Resolver::build_where(graph, evidence.clone(), |n| {
                         if matches!(n.kind, NodeKind::Contract(_)) {
                             return true;
                         }
@@ -825,7 +1308,19 @@ pub fn link(
                         }
                     })
                 });
-            let Some((to_ids, confidence)) = targets.resolve_ref(resolved_ref) else {
+            let overriding = targets.overriding(resolved_ref);
+            let resolved = match targets.resolve_ref(resolved_ref) {
+                // A guess by name adds nothing once the implementations are known.
+                Some((_, Confidence::Heuristic)) if !overriding.is_empty() => None,
+                resolved => resolved,
+            };
+            edges.extend(overriding.into_iter().map(|to| Edge {
+                from: from_id.clone(),
+                to,
+                kind: r.kind,
+                confidence: Confidence::Probable,
+            }));
+            let Some((to_ids, confidence)) = resolved else {
                 continue;
             };
             for to_id in &to_ids {

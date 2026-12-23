@@ -1,10 +1,10 @@
 use crate::target;
 
-/// Calls `target::shared` by its bare short name — indistinguishable, to the linker's
-/// structural resolution, from a call to `decoy::shared`. Two candidates for the same
-/// short name means this call site resolves to both with `Confidence::Heuristic`.
+/// Calls `Target::shared` on an element of a list, whose type this file never states: to
+/// the linker it could be `Decoy::shared` just as well, so it resolves to both with
+/// `Confidence::Heuristic`.
 pub fn call_ambiguous() -> bool {
-    target::shared()
+    crate::REGISTRY[0].shared()
 }
 
 /// Calls `target::unique_target`, whose short name has exactly one candidate anywhere in

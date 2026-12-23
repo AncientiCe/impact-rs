@@ -41,15 +41,11 @@ fn query(cache_dir: &Path, extra_args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).expect("query --json output should be valid JSON")
 }
 
-/// `confidence` wires (hand-traced from the source): `target.rs` declares `shared` and
-/// `unique_target`; `decoy.rs` declares a second, unrelated `shared` purely to give the
-/// linker's short-name tier two candidates for that name; `caller.rs` calls
-/// `target::shared()` from `call_ambiguous` and `target::unique_target()` from
-/// `call_precise`. Both calls use the same qualified-call syntax, but only `to_name`'s
-/// *last* identifier is ever tracked (`impact-lang-rust`'s call extraction), so
-/// `call_ambiguous` resolves against both `target::shared` and `decoy::shared` —
-/// `Confidence::Heuristic` — while `call_precise` resolves against the one and only
-/// `unique_target` in the project — `Confidence::Exact`.
+/// `confidence` wires (hand-traced from the source): `target.rs` declares `Target::shared`
+/// and `unique_target`; `decoy.rs` declares a second, unrelated `shared` method;
+/// `caller.rs` calls `shared` in `call_ambiguous` on a value whose type it never states,
+/// which could be either — `Confidence::Heuristic` — and `target::unique_target()` in
+/// `call_precise`, whose import says exactly where it goes — `Confidence::Exact`.
 #[test]
 fn direct_dependents_carry_per_entry_confidence() {
     let cache_dir = tempfile::tempdir().unwrap();

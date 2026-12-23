@@ -107,6 +107,7 @@ fn compute_impact(graph: &SymbolGraph, seeds: HashSet<NodeId>) -> ImpactReport {
             edge.kind,
             EdgeKind::Calls
                 | EdgeKind::References
+                | EdgeKind::Extends
                 | EdgeKind::Imports
                 | EdgeKind::Produces
                 | EdgeKind::Consumes
@@ -445,14 +446,23 @@ pub fn compute_diff_impact(graph: &SymbolGraph, touches: &DiffTouches) -> Impact
             .filter(|n| &n.file == file && !matches!(n.kind, NodeKind::Module))
             .collect();
 
-        for range in ranges {
-            for candidate in &candidates {
-                let span_end = candidate.end_line.max(candidate.line);
-                let overlaps = candidate.line < range.end && range.start <= span_end;
-                if overlaps {
-                    seeds.insert(candidate.id.clone());
-                }
-            }
+        for line in ranges.iter().cloned().flatten() {
+            let touched: Vec<&Node> = candidates
+                .iter()
+                .copied()
+                .filter(|n| n.line <= line && line <= n.end_line.max(n.line))
+                .collect();
+            // A line inside a method changes the method. Its class is only the wrapper
+            // around it: counting that as changed too would report everything that names
+            // the class, whichever method it uses.
+            let is_wrapper = |n: &Node| matches!(n.kind, NodeKind::Type | NodeKind::Trait);
+            let in_member = touched.iter().any(|n| !is_wrapper(n));
+            seeds.extend(
+                touched
+                    .iter()
+                    .filter(|n| !(in_member && is_wrapper(n)))
+                    .map(|n| n.id.clone()),
+            );
         }
     }
 

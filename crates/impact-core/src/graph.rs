@@ -88,6 +88,9 @@ pub struct Node {
 pub enum EdgeKind {
     Calls,
     References,
+    /// A class to the class or interface it extends. A dependency like `References`, and
+    /// what the linker follows to find a method the class inherits instead of declaring.
+    Extends,
     Implements,
     Contains,
     Imports,

@@ -1,8 +1,8 @@
-use crate::target;
+use crate::REGISTRY;
 
-/// Calls `target::shared` by its bare short name — indistinguishable, to the linker's
-/// structural resolution, from a call to `decoy::shared`. Resolves to both with
+/// Calls `Target::shared` on an element of a list, whose type this file never states: to
+/// the linker it could be `Decoy::shared` just as well, so it resolves to both with
 /// `Confidence::Heuristic`, making this the fixture's one weak (ambiguous) hop.
 pub fn call_ambiguous() -> bool {
-    target::shared()
+    REGISTRY[0].shared()
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use crate::adapter::RefTarget;
 
@@ -99,6 +100,19 @@ impl FileScope {
         self.locals.insert(name.into());
     }
 
+    /// Whether this file imports `name` or declares it at its top level.
+    pub fn knows(&self, name: &str) -> bool {
+        self.imports.contains_key(name) || self.locals.contains(name)
+    }
+
+    /// The module of this file's only glob import, if it has exactly one.
+    pub fn only_wildcard(&self) -> Option<&str> {
+        match self.wildcards.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
     pub fn module(&self) -> &str {
         &self.module
     }
@@ -142,5 +156,58 @@ impl FileScope {
     /// module.
     pub fn own(&self) -> RefTarget {
         RefTarget::Module(self.module.clone())
+    }
+}
+
+/// The local names one file binds — parameters, variables — and the type each one holds,
+/// where its own declaration says so (an annotation, a constructor call).
+///
+/// Bindings are looked up by position, because a name means something else in the next
+/// function: a parameter `order: Order` here says nothing about an `order` there.
+#[derive(Debug, Clone, Default)]
+pub struct Bindings {
+    by_name: HashMap<String, Vec<Binding>>,
+}
+
+#[derive(Debug, Clone)]
+struct Binding {
+    /// The byte range of the function (or file) the name is visible in.
+    scope: Range<usize>,
+    /// Where the binding itself starts.
+    at: usize,
+    type_name: Option<String>,
+}
+
+impl Bindings {
+    /// Records `name`, bound at byte `at` and visible throughout `scope`. `type_name` is
+    /// `None` when the declaration doesn't say what it holds.
+    pub fn add(
+        &mut self,
+        name: impl Into<String>,
+        scope: Range<usize>,
+        at: usize,
+        type_name: Option<String>,
+    ) {
+        self.by_name.entry(name.into()).or_default().push(Binding {
+            scope,
+            at,
+            type_name,
+        });
+    }
+
+    /// What `name` is at byte `position`: `None` when no local binding of it is visible
+    /// there, `Some(None)` when one is but its type isn't known.
+    ///
+    /// The innermost scope wins; within one, the last binding before `position` does.
+    pub fn get(&self, name: &str, position: usize) -> Option<Option<&str>> {
+        self.by_name
+            .get(name)?
+            .iter()
+            .filter(|b| b.scope.contains(&position))
+            .min_by_key(|b| {
+                let written_later = b.at > position;
+                (b.scope.len(), written_later, position.abs_diff(b.at))
+            })
+            .map(|b| b.type_name.as_deref())
     }
 }

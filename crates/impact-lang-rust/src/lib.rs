@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 use impact_core::{
-    ContractKind, ContractRef, ContractRole, DetectorConfig, EdgeKind, EventStrategy, FileAst,
-    FileScope, LanguageAdapter, NodeKind, PackageDecl, PackageDependency, RefDecl, RefTarget,
-    SymbolDecl,
+    Bindings, ContractKind, ContractRef, ContractRole, DetectorConfig, EdgeKind, EventStrategy,
+    FileAst, FileScope, LanguageAdapter, NodeKind, PackageDecl, PackageDependency, RefDecl,
+    RefTarget, SymbolDecl, MODULE_SCOPE,
 };
 use tree_sitter::Node;
 
@@ -77,17 +78,12 @@ impl LanguageAdapter for RustAdapter {
         let source = ast.source.as_bytes();
         let scope = build_scope(ast.tree.root_node(), source, &prefix, &crate_root);
         let field_types = collect_field_types(ast.tree.root_node(), source);
-        let binding_types = collect_binding_types(ast.tree.root_node(), source);
+        let mut bindings = Bindings::default();
+        let root = ast.tree.root_node();
+        collect_bindings(root, source, &root.byte_range(), &mut bindings);
         let mut impl_methods = HashMap::new();
-        let mut declared_fns = HashSet::new();
-        collect_impl_methods(
-            ast.tree.root_node(),
-            source,
-            &prefix,
-            &mut impl_methods,
-            &mut declared_fns,
-        );
-        let mut out = Vec::new();
+        collect_impl_methods(root, source, &prefix, &mut impl_methods);
+        let mut out = module_reexports(root, source, &prefix, &crate_root);
         collect_refs(
             ast.tree.root_node(),
             source,
@@ -97,9 +93,8 @@ impl LanguageAdapter for RustAdapter {
                 scope,
                 crate_root,
                 field_types,
-                binding_types,
+                bindings,
                 impl_methods,
-                declared_fns,
             },
             &mut out,
         );
@@ -221,8 +216,9 @@ fn join_dir(dir: &str, path: &str) -> String {
 
 /// The module path `crate::` means in a file: the crate root its `src/` directory is
 /// indexed under (`apps::gateway::src` for `apps/gateway/src/bridge.rs`, `` for a
-/// top-level `src/`), or, for a file outside any `src/` (an integration test, an
-/// example), the file itself — each of those is a crate root of its own.
+/// top-level `src/`). A file outside any `src/` — an integration test, an example, or a
+/// binary whose manifest puts it somewhere else (`crates/core/main.rs`) — doesn't say where
+/// its crate starts, so `crate` stays as written for the linker to place.
 fn crate_root(rel_path: &str) -> String {
     let path = rel_path.replace('\\', "/");
     if path.starts_with("src/") {
@@ -230,7 +226,7 @@ fn crate_root(rel_path: &str) -> String {
     }
     match path.rfind("/src/") {
         Some(end) => path[..end + "/src".len()].replace('/', "::"),
-        None => module_prefix(&path),
+        None => "crate".to_string(),
     }
 }
 
@@ -482,34 +478,24 @@ struct FileContext {
     /// Each struct field's declared type as path segments — `["semantic", "Engine"]`
     /// for `semantic: semantic::Engine` — so the module the type lives in survives.
     field_types: HashMap<String, Vec<String>>,
-    binding_types: HashMap<String, String>,
+    /// What each `let` and parameter holds, as the type's path segments joined by `::`.
+    bindings: Bindings,
     /// Each method declared in an `impl` block here, by qualified path, mapped to the
     /// impl's type — what `self` is inside that method.
     impl_methods: HashMap<String, String>,
-    /// Every function name declared anywhere in this file, which is what a `self.method()`
-    /// resolved against this file's own module can reach.
-    declared_fns: HashSet<String>,
 }
 
 /// Records every `impl` method in the file under the same qualified path `collect_refs`
-/// gives it (the impl's type appended to the enclosing module prefix), together with
-/// every function name declared at all.
+/// gives it (the impl's type appended to the enclosing module prefix).
 fn collect_impl_methods(
     node: Node,
     source: &[u8],
     prefix: &str,
     impl_methods: &mut HashMap<String, String>,
-    declared_fns: &mut HashSet<String>,
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "function_item" | "function_signature_item" => {
-                if let Some(name) = field_text(child, "name", source) {
-                    declared_fns.insert(name.to_string());
-                }
-                collect_impl_methods(child, source, prefix, impl_methods, declared_fns);
-            }
             "impl_item" => {
                 if let (Some(type_name), Some(body)) = (
                     impl_type_name(child, source),
@@ -525,7 +511,7 @@ fn collect_impl_methods(
                             impl_methods.insert(join_path(&impl_prefix, name), type_name.into());
                         }
                     }
-                    collect_impl_methods(body, source, &impl_prefix, impl_methods, declared_fns);
+                    collect_impl_methods(body, source, &impl_prefix, impl_methods);
                 }
             }
             "mod_item" => {
@@ -533,38 +519,106 @@ fn collect_impl_methods(
                     field_text(child, "name", source),
                     child.child_by_field_name("body"),
                 ) {
-                    let mod_prefix = join_path(prefix, name);
-                    collect_impl_methods(body, source, &mod_prefix, impl_methods, declared_fns);
+                    collect_impl_methods(body, source, &join_path(prefix, name), impl_methods);
                 }
             }
-            _ => collect_impl_methods(child, source, prefix, impl_methods, declared_fns),
+            _ => collect_impl_methods(child, source, prefix, impl_methods),
         }
     }
 }
 
-/// `self.method()` where this file declares no `method` at all: Rust lets a type's
-/// inherent methods live in any module of its crate (`impl Session` split across
-/// `session.rs` and `session_auth.rs`), so the call names `Type::method` somewhere in the
-/// crate, not a symbol of this file's own module — which, having none, could only drop
-/// the edge. A file that does declare `method` keeps resolving against itself as before.
-fn self_method_elsewhere(
-    func: Node,
-    name: &str,
-    from: &str,
-    ctx: &FileContext,
-) -> Option<(String, RefTarget)> {
-    let on_self = func.kind() == "field_expression"
-        && func
-            .child_by_field_name("value")
-            .is_some_and(|v| v.kind() == "self");
-    if !on_self || ctx.declared_fns.contains(name) {
-        return None;
-    }
+/// `name` on the type whose `impl` the function `from` sits in — what `self.name()` and
+/// `Self::name()` mean there. `None` outside an `impl`.
+///
+/// Rust lets a type's inherent methods live in any module of its crate (`impl Session`
+/// split across `session.rs` and `session_auth.rs`), so a name this file's own `impl`
+/// blocks don't declare is looked for in the whole crate.
+fn own_member(name: &str, from: &str, ctx: &FileContext) -> Option<(String, RefTarget)> {
     let type_name = ctx.impl_methods.get(from)?;
-    Some((
-        format!("{type_name}::{name}"),
-        RefTarget::Module(ctx.crate_root.clone()),
-    ))
+    let member = format!("{type_name}::{name}");
+    let suffix = format!("::{member}");
+    let here = ctx
+        .impl_methods
+        .keys()
+        .any(|path| *path == member || path.ends_with(&suffix));
+    let module = if here {
+        ctx.scope.module()
+    } else {
+        &ctx.crate_root
+    };
+    Some((member, RefTarget::Module(module.to_string())))
+}
+
+/// One reference per name a `use` (or `extern crate .. as ..`) at this file's top level
+/// brings in, in the form the linker follows an import through (see `Reexports` in
+/// `impact_core::linker`). Private ones count too: a child module sees them through
+/// `super::`, which is how most test modules reach what they test. A Rust file has no
+/// module scope to be called from, so none of them becomes an edge of its own.
+fn module_reexports(root: Node, source: &[u8], prefix: &str, crate_root: &str) -> Vec<RefDecl> {
+    let mut names = Vec::new();
+    let modules = declared_modules(root, source);
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "use_declaration" => {
+                if let Some(argument) = child.child_by_field_name("argument") {
+                    let module = UseModule {
+                        prefix,
+                        crate_root,
+                        modules: &modules,
+                    };
+                    let mut imported = Vec::new();
+                    collect_use(argument, source, &module, &[], &mut imported);
+                    names.extend(imported);
+                }
+            }
+            "extern_crate_declaration" => {
+                if let Some(name) = field_text(child, "name", source) {
+                    names.push(Imported {
+                        local: field_text(child, "alias", source).unwrap_or(name).into(),
+                        original: name.into(),
+                        module: String::new(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let from = join_path(prefix, MODULE_SCOPE);
+    let reexport = |to_name: String, module: String| RefDecl {
+        from_qualified_path: from.clone(),
+        to_name,
+        kind: EdgeKind::Imports,
+        to_target: RefTarget::Module(module),
+    };
+    let mut out = Vec::new();
+    for name in names {
+        if name.local == "*" {
+            out.push(reexport("*".to_string(), name.module));
+            continue;
+        }
+        // Whether the path names an item or a module isn't visible from here, so it is
+        // reported as both; only the one that exists resolves to anything.
+        let as_module = prepend_module(&name.module, &name.original);
+        out.push(reexport(format!("* as {}", name.local), as_module));
+        out.push(reexport(
+            format!("{} as {}", name.original, name.local),
+            name.module,
+        ));
+    }
+    out
+}
+
+/// The modules this file declares (`mod store;`), which a path starting with one of them
+/// means before it means any crate.
+fn declared_modules(root: Node, source: &[u8]) -> HashSet<String> {
+    let mut cursor = root.walk();
+    root.children(&mut cursor)
+        .filter(|c| c.kind() == "mod_item")
+        .filter_map(|c| field_text(c, "name", source))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Collects this file's `use` declarations and top-level item names into a `FileScope`.
@@ -572,15 +626,28 @@ fn self_method_elsewhere(
 /// A name with neither a `use` nor a declaration here is `Opaque`: in Rust it's a macro,
 /// a prelude item, or something in another module that this file never named, and none of
 /// those are evidence that a same-named symbol elsewhere in the project is the target.
+///
+/// A `use` further down, in an inline module (`mod tests { use crate::Store; }`) or a
+/// function body, counts for the whole file as well, unless the top level already binds the
+/// name. A glob there doesn't: `use super::*` in a test module only repeats this file.
 fn build_scope(root: Node, source: &[u8], prefix: &str, crate_root: &str) -> FileScope {
     let mut scope = FileScope::new(prefix, RefTarget::Opaque);
+    let modules = declared_modules(root, source);
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
             "use_declaration" => {
                 if let Some(argument) = child.child_by_field_name("argument") {
-                    let module = UseModule { prefix, crate_root };
-                    collect_use(argument, source, &module, &[], &mut scope);
+                    let module = UseModule {
+                        prefix,
+                        crate_root,
+                        modules: &modules,
+                    };
+                    let mut imported = Vec::new();
+                    collect_use(argument, source, &module, &[], &mut imported);
+                    for name in imported {
+                        bind_import(name, &mut scope);
+                    }
                 }
             }
             "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
@@ -592,7 +659,99 @@ fn build_scope(root: Node, source: &[u8], prefix: &str, crate_root: &str) -> Fil
             _ => {}
         }
     }
+    let mut inner_fns = Vec::new();
+    collect_inner_fns(root, source, &mut inner_fns);
+    for name in inner_fns {
+        if !scope.knows(&name) {
+            scope.declare_local(name);
+        }
+    }
+    let mut nested = Vec::new();
+    collect_nested_uses(root, source, prefix, crate_root, false, &mut nested);
+    for name in nested {
+        if name.local != "*" && !scope.knows(&name.local) {
+            bind_import(name, &mut scope);
+        }
+    }
     scope
+}
+
+fn bind_import(name: Imported, scope: &mut FileScope) {
+    if name.local == "*" {
+        scope.add_wildcard(name.module);
+    } else if name.local == name.original {
+        scope.add_import(name.local, name.module);
+    } else {
+        scope.add_aliased_import(name.local, name.original, name.module);
+    }
+}
+
+/// The free functions of this file's inline modules (`mod tests { fn check() {} }`), which
+/// the code beside them calls by bare name.
+fn collect_inner_fns(node: Node, source: &[u8], out: &mut Vec<String>) {
+    let mut cursor = node.walk();
+    for module in node
+        .children(&mut cursor)
+        .filter(|c| c.kind() == "mod_item")
+        .filter_map(|c| c.child_by_field_name("body"))
+    {
+        let mut inner = module.walk();
+        out.extend(
+            module
+                .children(&mut inner)
+                .filter(|c| c.kind() == "function_item")
+                .filter_map(|c| field_text(c, "name", source))
+                .map(str::to_string),
+        );
+        collect_inner_fns(module, source, out);
+    }
+}
+
+/// Every name a `use` below the top level brings in, read from the module it stands in.
+fn collect_nested_uses(
+    node: Node,
+    source: &[u8],
+    prefix: &str,
+    crate_root: &str,
+    nested: bool,
+    out: &mut Vec<Imported>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "use_declaration" if nested => {
+                if let Some(argument) = child.child_by_field_name("argument") {
+                    let module = UseModule {
+                        prefix,
+                        crate_root,
+                        modules: &HashSet::new(),
+                    };
+                    collect_use(argument, source, &module, &[], out);
+                }
+            }
+            "mod_item" => {
+                if let (Some(name), Some(body)) = (
+                    field_text(child, "name", source),
+                    child.child_by_field_name("body"),
+                ) {
+                    let inner = join_path(prefix, name);
+                    collect_nested_uses(body, source, &inner, crate_root, true, out);
+                }
+            }
+            "function_item" => {
+                collect_nested_uses(child, source, prefix, crate_root, true, out);
+            }
+            _ => collect_nested_uses(child, source, prefix, crate_root, nested, out),
+        }
+    }
+}
+
+/// One name a `use` tree brings in: what this file calls it, what `module` calls it, and
+/// the module it comes from. A glob is `*` under both names.
+struct Imported {
+    local: String,
+    original: String,
+    module: String,
 }
 
 /// Walks one `use` tree, accumulating the module path in `path` and recording each leaf
@@ -601,37 +760,42 @@ fn build_scope(root: Node, source: &[u8], prefix: &str, crate_root: &str) -> Fil
 /// `crate::` becomes the file's crate root and `self::` its own module, so neither can be
 /// mistaken for a dependency of the same name (see `PackageDecl`). `super::` climbs one
 /// segment out of the current module, which is as far as a purely structural reading can
-/// honestly go.
+/// honestly go. `use store::{self}` brings in the module itself, under its own name.
 fn collect_use(
     node: Node,
     source: &[u8],
     module: &UseModule,
     path: &[String],
-    scope: &mut FileScope,
+    out: &mut Vec<Imported>,
 ) {
+    let mut record = |local: &str, original: &str, path: &[String]| {
+        out.push(Imported {
+            local: local.to_string(),
+            original: original.to_string(),
+            module: path.join("::"),
+        })
+    };
     match node.kind() {
         "scoped_identifier" | "scoped_use_list" | "use_wildcard" => {
-            let (qualifier_path, leaf) = match node.kind() {
-                "use_wildcard" => (node.child_by_field_name("path"), None),
-                _ => (
-                    node.child_by_field_name("path"),
-                    node.child_by_field_name("name"),
-                ),
-            };
+            // A wildcard's path is its only named child; the grammar gives it no field.
+            let qualifier_path = node.child_by_field_name("path").or_else(|| {
+                node.named_child(0)
+                    .filter(|_| node.kind() == "use_wildcard")
+            });
             let mut path = path.to_vec();
             if let Some(qualifier) = qualifier_path {
                 extend_use_path(qualifier, source, module, &mut path);
             }
             match node.kind() {
-                "use_wildcard" => scope.add_wildcard(path.join("::")),
+                "use_wildcard" => record("*", "*", &path),
                 "scoped_use_list" => {
                     if let Some(list) = node.child_by_field_name("list") {
-                        collect_use(list, source, module, &path, scope);
+                        collect_use(list, source, module, &path, out);
                     }
                 }
                 _ => {
-                    if let Some(name) = leaf.and_then(|n| n.utf8_text(source).ok()) {
-                        scope.add_import(name, path.join("::"));
+                    if let Some(name) = field_text(node, "name", source) {
+                        record(name, name, &path);
                     }
                 }
             }
@@ -640,27 +804,34 @@ fn collect_use(
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if !matches!(child.kind(), "," | "{" | "}") {
-                    collect_use(child, source, module, path, scope);
+                    collect_use(child, source, module, path, out);
                 }
             }
         }
         "use_as_clause" => {
             // `use a::b::C as D` — D is what call sites here write, a::b is where it lives.
             let mut path = path.to_vec();
-            if let Some(original) = node.child_by_field_name("path") {
-                if original.kind() == "scoped_identifier" {
-                    if let Some(qualifier) = original.child_by_field_name("path") {
-                        extend_use_path(qualifier, source, module, &mut path);
-                    }
+            let Some(original) = node.child_by_field_name("path") else {
+                return;
+            };
+            if original.kind() == "scoped_identifier" {
+                if let Some(qualifier) = original.child_by_field_name("path") {
+                    extend_use_path(qualifier, source, module, &mut path);
                 }
             }
-            if let Some(alias) = field_text(node, "alias", source) {
-                scope.add_import(alias, path.join("::"));
+            let name = rightmost_identifier(original, source);
+            if let (Some(alias), Some(name)) = (field_text(node, "alias", source), name) {
+                record(alias, name, &path);
+            }
+        }
+        "self" => {
+            if let Some((name, parent)) = path.split_last() {
+                record(name, name, parent);
             }
         }
         "identifier" => {
             if let Ok(name) = node.utf8_text(source) {
-                scope.add_import(name, path.join("::"));
+                record(name, name, path);
             }
         }
         _ => {}
@@ -673,6 +844,8 @@ struct UseModule<'a> {
     prefix: &'a str,
     /// This file's crate root (`crate::`).
     crate_root: &'a str,
+    /// The modules declared beside the `use` (see `declared_modules`).
+    modules: &'a HashSet<String>,
 }
 
 fn push_segments(path: &mut Vec<String>, module: &str) {
@@ -724,6 +897,9 @@ fn extend_use_path(node: Node, source: &[u8], module: &UseModule, path: &mut Vec
         }
         _ => {
             if let Ok(text) = node.utf8_text(source) {
+                if path.is_empty() && module.modules.contains(text) {
+                    push_segments(path, module.prefix);
+                }
                 path.push(text.to_string());
             }
         }
@@ -734,17 +910,23 @@ fn extend_use_path(node: Node, source: &[u8], module: &UseModule, path: &mut Vec
 /// a field (`self.service.charge()`) can be resolved via the type's own import rather
 /// than falling back to the field name alone.
 ///
-/// Keyed by field name across the whole file rather than per struct: the enclosing struct
-/// at a `self.field` call site is knowable, but two structs in one file sharing a field
-/// name *and* disagreeing on its type is rare enough that carrying the extra state buys
-/// nothing. Worst case the wrong type resolves and the call comes back `Probable`.
+/// Keyed by field name across the whole file rather than per struct, because the struct at
+/// a call site often isn't knowable (`s.field` on an untyped closure parameter). A name two
+/// structs give different types is therefore no evidence, and is left out.
 fn collect_field_types(root: Node, source: &[u8]) -> HashMap<String, Vec<String>> {
-    let mut out = HashMap::new();
-    collect_field_types_inner(root, source, &mut out);
-    out
+    let mut found = HashMap::new();
+    collect_field_types_inner(root, source, &mut found);
+    found
+        .into_iter()
+        .filter_map(|(name, declared)| Some((name, declared?)))
+        .collect()
 }
 
-fn collect_field_types_inner(node: Node, source: &[u8], out: &mut HashMap<String, Vec<String>>) {
+fn collect_field_types_inner(
+    node: Node,
+    source: &[u8],
+    out: &mut HashMap<String, Option<Vec<String>>>,
+) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "field_declaration" {
@@ -752,9 +934,9 @@ fn collect_field_types_inner(node: Node, source: &[u8], out: &mut HashMap<String
                 field_text(child, "name", source),
                 child.child_by_field_name("type"),
             ) {
-                if let Some(segments) = base_type_segments(type_node, source) {
-                    out.insert(name.to_string(), segments);
-                }
+                let declared = base_type_segments(type_node, source);
+                let agrees = out.get(name).is_none_or(|known| *known == declared);
+                out.insert(name.to_string(), declared.filter(|_| agrees));
             }
             continue;
         }
@@ -762,44 +944,54 @@ fn collect_field_types_inner(node: Node, source: &[u8], out: &mut HashMap<String
     }
 }
 
-/// Maps each `let`-bound name in this file to the type it holds, where the binding says
-/// so plainly: an annotation (`let s: PaymentService = ...`), a struct literal, a unit
-/// struct, or an associated-function call (`PaymentService::new()`). That covers how a
-/// receiver acquires its type in most Rust call sites without doing type inference —
-/// anything less obvious is left out, and its method calls stay `Opaque`.
-///
-/// Keyed by name across the file for the same reason `collect_field_types` is: shadowing
-/// the same name with a different type in one file is rare, and getting it wrong costs a
-/// confidence tier, not a missed caller.
-fn collect_binding_types(root: Node, source: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    collect_binding_types_inner(root, source, &mut out);
-    out
-}
-
-fn collect_binding_types_inner(node: Node, source: &[u8], out: &mut HashMap<String, String>) {
+/// Records what each `let` and parameter in this file holds, where the code says so
+/// plainly: an annotation (`let s: PaymentService = ...`, `route: &Router`), a struct
+/// literal, a unit struct, or an associated-function call (`PaymentService::new()`). That
+/// covers how a receiver acquires its type in most Rust call sites without doing type
+/// inference — anything less obvious is recorded as unknown, and its method calls stay
+/// `Opaque`.
+fn collect_bindings(node: Node, source: &[u8], scope: &Range<usize>, out: &mut Bindings) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.kind() == "let_declaration" {
-            if let Some(name) = child
-                .child_by_field_name("pattern")
-                .filter(|p| p.kind() == "identifier")
-                .and_then(|p| p.utf8_text(source).ok())
-            {
-                let declared = child
-                    .child_by_field_name("type")
-                    .and_then(|t| base_type_name(t, source))
-                    .or_else(|| {
-                        child
-                            .child_by_field_name("value")
-                            .and_then(|v| expression_type_name(v, source))
-                    });
-                if let Some(type_name) = declared {
-                    out.insert(name.to_string(), type_name.to_string());
+        match child.kind() {
+            "function_item" => {
+                collect_bindings(child, source, &child.byte_range(), out);
+                continue;
+            }
+            "parameter" | "let_declaration" => {
+                let name = child
+                    .child_by_field_name("pattern")
+                    .and_then(|p| binding_name(p, source));
+                if let Some(name) = name {
+                    let declared = child
+                        .child_by_field_name("type")
+                        .and_then(|t| base_type_segments(t, source))
+                        .map(|segments| segments.join("::"))
+                        .or_else(|| {
+                            let value = child.child_by_field_name("value")?;
+                            expression_type_name(value, source).map(str::to_string)
+                        });
+                    out.add(name, scope.clone(), child.start_byte(), declared);
                 }
             }
+            _ => {}
         }
-        collect_binding_types_inner(child, source, out);
+        collect_bindings(child, source, scope, out);
+    }
+}
+
+/// The name a simple pattern binds: `route`, `mut route`, `ref route`.
+fn binding_name<'a>(pattern: Node, source: &'a [u8]) -> Option<&'a str> {
+    match pattern.kind() {
+        "identifier" => pattern.utf8_text(source).ok(),
+        "mut_pattern" | "ref_pattern" => {
+            let mut cursor = pattern.walk();
+            let inner = pattern
+                .named_children(&mut cursor)
+                .find(|c| c.kind() == "identifier")?;
+            inner.utf8_text(source).ok()
+        }
+        _ => None,
     }
 }
 
@@ -876,10 +1068,44 @@ fn base_type_name<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
     None
 }
 
+/// Generic types that hand out what they hold: smart pointers, locks and their guards,
+/// `Option`, and the shared-state extractors of axum and actix.
+const WRAPPERS: &[&str] = &[
+    "Arc",
+    "Box",
+    "Cell",
+    "Cow",
+    "Data",
+    "Extension",
+    "LazyLock",
+    "Mutex",
+    "MutexGuard",
+    "OnceCell",
+    "OnceLock",
+    "Option",
+    "Pin",
+    "Rc",
+    "Ref",
+    "RefCell",
+    "RefMut",
+    "RwLock",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+    "State",
+];
+
 /// `base_type_name` with the type's own path kept: `["semantic", "Engine"]` for
 /// `Arc<semantic::Engine>`, `["Engine"]` for `&Engine`.
+///
+/// Only wrappers whose methods are mostly their content's are looked through. A call on a
+/// `Vec<Item>` or a `Deserializer<Value>` is a call on the container.
 fn base_type_segments(node: Node, source: &[u8]) -> Option<Vec<String>> {
     if node.kind() == "generic_type" {
+        let mut outer = Vec::new();
+        path_segments(node, source, &mut outer);
+        if !outer.last().is_some_and(|t| WRAPPERS.contains(&t.as_str())) {
+            return Some(outer);
+        }
         if let Some(arguments) = node.child_by_field_name("type_arguments") {
             if let Some(inner) = base_type_segments(arguments, source) {
                 return Some(inner);
@@ -928,82 +1154,301 @@ fn field_type_target(segments: &[String], ctx: &FileContext) -> RefTarget {
     }
 }
 
-/// Where a call's callee expression points, as far as this file can say.
+/// The name and target of a call, given its callee expression.
 ///
 /// The shapes that carry evidence: a bare name the file imports or declares, a path
-/// (`crate::repo::save`, `PaymentService::charge`) whose qualifier normalizes to a
-/// module, `self.method()`, and `<anything>.field.method()` where a struct in this file
-/// declares `field`'s type. Anything else — a method call on an untyped local, a
-/// parameter, a chained call — is `Opaque`, because the receiver's type needs the type
-/// inference this adapter deliberately doesn't do.
-fn call_target(func: Node, source: &[u8], ctx: &FileContext) -> RefTarget {
+/// (`crate::repo::save`, `PaymentService::charge`) whose qualifier normalizes to a module,
+/// `self.method()`, and a method on something whose type this file declares — a field, a
+/// parameter, a `let` (see `receiver_type`). Anything else, a chained call say, is
+/// `Opaque`, because the receiver's type needs the type inference this adapter deliberately
+/// doesn't do.
+fn callee_ref(
+    func: Node,
+    from: &str,
+    source: &[u8],
+    ctx: &FileContext,
+) -> Option<(String, RefTarget)> {
     match func.kind() {
-        "identifier" => func
-            .utf8_text(source)
-            .map(|name| ctx.scope.bare(name))
-            .unwrap_or(RefTarget::Opaque),
-        "scoped_identifier" => match func.child_by_field_name("path") {
-            Some(path) => {
-                let mut segments = Vec::new();
-                path_segments(path, source, &mut segments);
-                qualifier_target(&segments, ctx)
-            }
-            None => RefTarget::Opaque,
-        },
         // `foo::<T>()` — the turbofish wraps the real callee one level down.
-        "generic_function" => match func.child_by_field_name("function") {
-            Some(inner) => call_target(inner, source, ctx),
-            None => RefTarget::Opaque,
-        },
-        "field_expression" => match func.child_by_field_name("value") {
-            Some(receiver) => receiver_target(receiver, source, ctx),
-            None => RefTarget::Opaque,
-        },
-        _ => RefTarget::Opaque,
+        "generic_function" => callee_ref(func.child_by_field_name("function")?, from, source, ctx),
+        "scoped_identifier" => {
+            let name = field_text(func, "name", source)?;
+            match func.child_by_field_name("path") {
+                Some(qualifier) => Some(type_qualified_ref(qualifier, name, from, source, ctx)),
+                None => Some((name.to_string(), RefTarget::Opaque)),
+            }
+        }
+        "field_expression" => {
+            let name = field_text(func, "field", source)?;
+            let receiver = func.child_by_field_name("value")?;
+            Some(method_ref(receiver, name, from, source, ctx))
+        }
+        "identifier" => {
+            let name = func.utf8_text(source).ok()?;
+            Some(bare_ref(name, ctx))
+        }
+        _ => {
+            let name = last_identifier_text(func, source)?;
+            Some((name.to_string(), RefTarget::Opaque))
+        }
     }
 }
 
-/// The target for a method call's receiver: `self` is this file's own module, a field
-/// access resolves through the field's declared type, and everything else is `Opaque`.
+/// A bare name, recorded the way the module it comes from spells it.
+fn bare_ref(name: &str, ctx: &FileContext) -> (String, RefTarget) {
+    let original = ctx.scope.original_name(name);
+    match ctx.scope.bare(name) {
+        // Nothing stands in front of the name, so it can't be a method.
+        RefTarget::Module(module) => (format!("::{original}"), RefTarget::Module(module)),
+        target => (original.to_string(), target),
+    }
+}
+
+/// `receiver.name()`: the method of the receiver's type, when this file says what that is.
+fn method_ref(
+    receiver: Node,
+    name: &str,
+    from: &str,
+    source: &[u8],
+    ctx: &FileContext,
+) -> (String, RefTarget) {
+    if receiver.kind() == "self" {
+        return own_member(name, from, ctx).unwrap_or_else(|| (name.to_string(), ctx.scope.own()));
+    }
+    match receiver_type(receiver, source, ctx) {
+        Some(segments) => typed_member_ref(&segments, name, from, ctx),
+        None => untyped_method(name),
+    }
+}
+
+/// A method call on something of unknown type.
+fn untyped_method(name: &str) -> (String, RefTarget) {
+    let target = if STD_METHODS.contains(&name) {
+        RefTarget::Builtin
+    } else {
+        RefTarget::Opaque
+    };
+    (name.to_string(), target)
+}
+
+/// The path segments of a receiver's type: a `let` or parameter's own, or a field's.
 ///
 /// The field's owner doesn't have to be `self`: in `app.blocking(|s| s.semantic.search())`
 /// the closure parameter `s` has no type this adapter can read, but the field name alone
 /// still finds the declaration (see `collect_field_types` for why a name is enough).
-fn receiver_target(receiver: Node, source: &[u8], ctx: &FileContext) -> RefTarget {
+fn receiver_type(receiver: Node, source: &[u8], ctx: &FileContext) -> Option<Vec<String>> {
     match receiver.kind() {
-        "self" => ctx.scope.own(),
-        "identifier" => receiver
-            .utf8_text(source)
-            .map(|name| binding_target(name, ctx))
-            .unwrap_or(RefTarget::Opaque),
-        "field_expression" => receiver
-            .child_by_field_name("field")
-            .and_then(|f| f.utf8_text(source).ok())
-            .and_then(|field| ctx.field_types.get(field))
-            .map(|segments| field_type_target(segments, ctx))
-            .unwrap_or(RefTarget::Opaque),
-        _ => RefTarget::Opaque,
+        "identifier" => binding_type(receiver.utf8_text(source).ok()?, receiver, ctx),
+        "field_expression" => ctx
+            .field_types
+            .get(field_text(receiver, "field", source)?)
+            .cloned(),
+        _ => None,
     }
 }
 
-/// Where a call on a plain identifier receiver points: through the binding's known type
-/// when there is one (`let handler = PaymentHandler; handler.run()`), otherwise treating
-/// the identifier itself as a qualifier — a module alias or an imported type.
-fn binding_target(name: &str, ctx: &FileContext) -> RefTarget {
-    match ctx.binding_types.get(name) {
-        Some(type_name) => ctx.scope.qualified(type_name),
-        None => ctx.scope.qualified(name),
+/// The type the name `name`, read at `at`, was bound to. A name no binding covers can still
+/// be a `static` or an imported type.
+fn binding_type(name: &str, at: Node, ctx: &FileContext) -> Option<Vec<String>> {
+    match ctx.bindings.get(name, at.start_byte()) {
+        Some(bound) => bound.map(|t| t.split("::").map(str::to_string).collect()),
+        None => ctx.scope.knows(name).then(|| vec![name.to_string()]),
     }
 }
 
-/// Flattens a path expression into its segments: `["crate", "repo"]` for `crate::repo`.
+/// `name` as a member of the type at `segments`.
+fn typed_member_ref(
+    segments: &[String],
+    name: &str,
+    from: &str,
+    ctx: &FileContext,
+) -> (String, RefTarget) {
+    let Some((type_name, module)) = segments.split_last() else {
+        return untyped_method(name);
+    };
+    if type_name == "Self" {
+        return own_member(name, from, ctx).unwrap_or_else(|| untyped_method(name));
+    }
+    let original = ctx.scope.original_name(type_name);
+    if !module.is_empty() {
+        return match field_type_target(segments, ctx) {
+            target @ RefTarget::Module(_) => (format!("{type_name}::{name}"), target),
+            _ => untyped_method(name),
+        };
+    }
+    match type_target(type_name, ctx) {
+        Some(target) => (format!("{original}::{name}"), target),
+        // A generic parameter or a standard type: a trait of this project may still give
+        // it the method.
+        None => untyped_method(name),
+    }
+}
+
+/// Where a type named without a path comes from: an import, this file, or this file's only
+/// glob import (`use super::*;`).
+fn type_target(type_name: &str, ctx: &FileContext) -> Option<RefTarget> {
+    match ctx.scope.qualified(type_name) {
+        RefTarget::Module(module) => Some(RefTarget::Module(module)),
+        _ if STD_TYPES.contains(&type_name) || type_name.len() == 1 => None,
+        _ => ctx
+            .scope
+            .only_wildcard()
+            .map(|module| RefTarget::Module(module.to_string())),
+    }
+}
+
+/// Types every Rust file has without importing them, or that are imported from `std` often
+/// enough that a project's own `impl` for one says nothing about a call on it.
+const STD_TYPES: &[&str] = &[
+    "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock",
+    "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "Cow", "Path", "PathBuf", "OsStr",
+    "OsString", "Duration", "Instant", "Some", "None", "Ok", "Err",
+];
+
+/// Methods of the standard library's everyday types and traits.
+const STD_METHODS: &[&str] = &[
+    "all",
+    "and_then",
+    "any",
+    "append",
+    "arg",
+    "args",
+    "as_bytes",
+    "as_deref",
+    "as_mut",
+    "as_ref",
+    "as_slice",
+    "as_str",
+    "borrow",
+    "borrow_mut",
+    "bytes",
+    "chain",
+    "chars",
+    "clear",
+    "clone",
+    "cloned",
+    "cmp",
+    "collect",
+    "contains",
+    "contains_key",
+    "copied",
+    "count",
+    "drain",
+    "elapsed",
+    "ends_with",
+    "entry",
+    "enumerate",
+    "eq",
+    "err",
+    "exists",
+    "expect",
+    "extend",
+    "file_name",
+    "filter",
+    "filter_map",
+    "find",
+    "find_map",
+    "first",
+    "flat_map",
+    "flatten",
+    "flush",
+    "fmt",
+    "fold",
+    "for_each",
+    "get",
+    "get_mut",
+    "hash",
+    "insert",
+    "into",
+    "into_inner",
+    "into_iter",
+    "is_empty",
+    "is_err",
+    "is_none",
+    "is_ok",
+    "is_some",
+    "iter",
+    "iter_mut",
+    "join",
+    "keys",
+    "last",
+    "len",
+    "lines",
+    "lock",
+    "map",
+    "map_err",
+    "matches",
+    "max",
+    "min",
+    "next",
+    "ok",
+    "ok_or",
+    "ok_or_else",
+    "or_else",
+    "parent",
+    "parse",
+    "peek",
+    "poll",
+    "pop",
+    "position",
+    "push",
+    "push_str",
+    "read",
+    "read_to_string",
+    "recv",
+    "remove",
+    "replace",
+    "resize",
+    "retain",
+    "rev",
+    "send",
+    "skip",
+    "sort",
+    "sort_by",
+    "spawn",
+    "split",
+    "splitn",
+    "starts_with",
+    "stderr",
+    "stdin",
+    "stdout",
+    "sum",
+    "swap",
+    "take",
+    "to_owned",
+    "to_string",
+    "to_vec",
+    "trim",
+    "truncate",
+    "try_from",
+    "try_into",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "values",
+    "wait",
+    "with_capacity",
+    "write",
+    "write_all",
+    "zip",
+];
+
+/// Flattens a path expression into its segments: `["crate", "repo"]` for `crate::repo`,
+/// `["Router"]` for `Router::<()>`.
 fn path_segments(node: Node, source: &[u8], out: &mut Vec<String>) {
-    if node.kind() == "scoped_identifier" {
+    if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
         if let Some(path) = node.child_by_field_name("path") {
             path_segments(path, source, out);
         }
         if let Some(name) = node.child_by_field_name("name") {
             path_segments(name, source, out);
+        }
+        return;
+    }
+    if node.kind() == "generic_type" {
+        if let Some(inner) = node.child_by_field_name("type") {
+            path_segments(inner, source, out);
         }
         return;
     }
@@ -1046,8 +1491,17 @@ fn qualifier_target(segments: &[String], ctx: &FileContext) -> RefTarget {
             ))
         }
         _ => match ctx.scope.qualified(first) {
-            RefTarget::Opaque => RefTarget::Module(segments.join("::")),
-            resolved => resolved,
+            // `body::Body`, where `body` was imported from (or declared in) `base`.
+            RefTarget::Module(base) if starts_uppercase(first) => RefTarget::Module(base),
+            RefTarget::Module(base) => {
+                let path = [
+                    &[ctx.scope.original_name(first).to_string()],
+                    &segments[1..],
+                ]
+                .concat();
+                RefTarget::Module(prepend_module(&base, &path.join("::")))
+            }
+            _ => RefTarget::Module(segments.join("::")),
         },
     }
 }
@@ -1060,30 +1514,41 @@ fn prepend_module(base: &str, rest: &str) -> String {
     }
 }
 
-/// Where a call found in a macro's flat token stream points. There's no parse tree to
-/// read here (see `scan_macro_calls`), only the tokens either side of the name: a `::`
-/// run in front is a path qualifier, a `.` in front makes it a method call on a receiver
-/// with no type to look up, and neither means a bare name.
-fn macro_call_target(ident: Node, source: &[u8], ctx: &FileContext) -> RefTarget {
+/// The name and target of a name found in a macro's flat token stream. There's no parse
+/// tree to read here (see `scan_macro_calls`), only the tokens in front of the name: a `::`
+/// run is a path qualifier, a `.` makes it a method call on the token before it, and
+/// neither means a bare name.
+fn macro_ref(ident: Node, from: &str, source: &[u8], ctx: &FileContext) -> (String, RefTarget) {
+    let name = ident.utf8_text(source).unwrap_or_default();
     let mut segments: Vec<String> = Vec::new();
     let mut previous = ident.prev_sibling();
     while let Some(separator) = previous {
         match separator.utf8_text(source) {
             Ok("::") => {}
-            // `handler.charge()` inside a macro: the receiver is the token in front of
-            // the dot, which a `let` binding may well have given a knowable type.
-            Ok(".") => {
+            Ok(".") if segments.is_empty() => {
                 return separator
                     .prev_sibling()
-                    .and_then(|receiver| receiver.utf8_text(source).ok())
-                    .map(|name| binding_target(name, ctx))
-                    .unwrap_or(RefTarget::Opaque);
+                    .map(|receiver| macro_method_ref(receiver, name, from, source, ctx))
+                    .unwrap_or_else(|| untyped_method(name));
             }
             _ => break,
         }
         let Some(segment) = separator.prev_sibling() else {
             break;
         };
+        // `Query::<T>::from_request`: the tokens between the angle brackets aren't part of
+        // the path.
+        if segment.utf8_text(source) == Ok(">") {
+            let mut opening = segment.prev_sibling();
+            while let Some(token) = opening.filter(|t| t.utf8_text(source) != Ok("<")) {
+                opening = token.prev_sibling();
+            }
+            previous = opening.and_then(|t| t.prev_sibling());
+            if previous.is_some_and(|p| p.utf8_text(source) == Ok("::")) {
+                continue;
+            }
+            break;
+        }
         let Ok(text) = segment.utf8_text(source) else {
             break;
         };
@@ -1092,13 +1557,38 @@ fn macro_call_target(ident: Node, source: &[u8], ctx: &FileContext) -> RefTarget
     }
 
     if segments.is_empty() {
-        return ident
-            .utf8_text(source)
-            .map(|name| ctx.scope.bare(name))
-            .unwrap_or(RefTarget::Opaque);
+        return bare_ref(name, ctx);
     }
     segments.reverse();
-    qualifier_target(&segments, ctx)
+    path_ref(&segments, name, from, ctx)
+}
+
+/// `receiver.name` inside a macro: `self.name`, `binding.name`, or `anything.field.name`.
+fn macro_method_ref(
+    receiver: Node,
+    name: &str,
+    from: &str,
+    source: &[u8],
+    ctx: &FileContext,
+) -> (String, RefTarget) {
+    let Ok(text) = receiver.utf8_text(source) else {
+        return untyped_method(name);
+    };
+    let is_field = receiver
+        .prev_sibling()
+        .is_some_and(|p| p.utf8_text(source) == Ok("."));
+    if text == "self" && !is_field {
+        return own_member(name, from, ctx).unwrap_or_else(|| (name.to_string(), ctx.scope.own()));
+    }
+    let segments = if is_field {
+        ctx.field_types.get(text).cloned()
+    } else {
+        binding_type(text, receiver, ctx)
+    };
+    match segments {
+        Some(segments) => typed_member_ref(&segments, name, from, ctx),
+        None => untyped_method(name),
+    }
 }
 
 /// Walks the same item shapes as `walk`, but descends into function bodies (which `walk`
@@ -1119,7 +1609,10 @@ fn collect_refs(
         match child.kind() {
             "function_item" => {
                 if let Some(name) = field_text(child, "name", source) {
-                    let qualified = join_path(prefix, name);
+                    // A function inside a function is no symbol of its own (see `walk`): what
+                    // it calls, the function around it depends on.
+                    let qualified =
+                        current_fn.map_or_else(|| join_path(prefix, name), str::to_string);
                     for signature in ["parameters", "return_type"] {
                         if let Some(types) = child.child_by_field_name(signature) {
                             emit_type_refs(types, source, &qualified, ctx, out);
@@ -1134,15 +1627,7 @@ fn collect_refs(
                 if let (Some(from), Some(func)) =
                     (current_fn, child.child_by_field_name("function"))
                 {
-                    if let Some(name) = last_identifier_text(func, source) {
-                        let path_qualifier = (func.kind() == "scoped_identifier")
-                            .then(|| func.child_by_field_name("path"))
-                            .flatten();
-                        let (to_name, to_target) = self_method_elsewhere(func, name, from, ctx)
-                            .or_else(|| {
-                                path_qualifier.map(|q| type_qualified_ref(q, name, source, ctx))
-                            })
-                            .unwrap_or_else(|| (name.to_string(), call_target(func, source, ctx)));
+                    if let Some((to_name, to_target)) = callee_ref(func, from, source, ctx) {
                         out.push(RefDecl {
                             from_qualified_path: from.to_string(),
                             to_name,
@@ -1216,14 +1701,15 @@ fn collect_refs(
             // happens to share a function's name resolves nowhere here and is dropped.
             "identifier" if is_value_position(child) => {
                 if let (Some(from), Ok(name)) = (current_fn, child.utf8_text(source)) {
-                    if let target @ (RefTarget::Module(_) | RefTarget::ModuleDefault(_)) =
-                        ctx.scope.bare(name)
+                    let is_local = ctx.bindings.get(name, child.start_byte()).is_some();
+                    if let ((to_name, to_target @ RefTarget::Module(_)), false) =
+                        (bare_ref(name, ctx), is_local)
                     {
                         out.push(RefDecl {
                             from_qualified_path: from.to_string(),
-                            to_name: name.to_string(),
+                            to_name,
                             kind: EdgeKind::References,
-                            to_target: target,
+                            to_target,
                         });
                     }
                 }
@@ -1260,9 +1746,20 @@ fn collect_refs(
                 // parses as a `scoped_identifier` — its whole text is exactly the
                 // `Enum::Variant` shape `Resolver`'s "last two segments" tier resolves,
                 // so this needs no special-casing beyond finding those nodes. A pattern
-                // has no calls to find, so this doesn't fall through to generic recursion.
+                // has no calls to find, but the guard after it does.
+                let guard = child.child_by_field_name("condition");
                 if let Some(from) = current_fn {
-                    emit_variant_refs(child, source, from, out);
+                    let mut parts = child.walk();
+                    for part in child.children(&mut parts) {
+                        if Some(part) != guard {
+                            emit_variant_refs(part, source, from, ctx, out);
+                        }
+                    }
+                }
+                // Walked from the pattern, not from the guard, whose own node may be the
+                // call itself.
+                if guard.is_some() {
+                    collect_refs(child, source, prefix, current_fn, ctx, out);
                 }
             }
             _ => {
@@ -1277,11 +1774,30 @@ fn collect_refs(
 /// or-pattern (`Pending | Failed(_)`), which just means more than one match here. Stops
 /// descending once it matches one, since a `scoped_identifier`'s own children (the two
 /// `identifier`s either side of `::`) aren't further patterns to find.
-fn emit_variant_refs(node: Node, source: &[u8], from: &str, out: &mut Vec<RefDecl>) {
+fn emit_variant_refs(
+    node: Node,
+    source: &[u8],
+    from: &str,
+    ctx: &FileContext,
+    out: &mut Vec<RefDecl>,
+) {
     // A struct-variant pattern (`ClientMessage::Join { room }`) names its variant with a
     // `scoped_type_identifier` instead — the same `Enum::Variant` text either way.
     if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
         if let Ok(text) = node.utf8_text(source) {
+            // `Self::Failed` inside the enum's own `impl`.
+            if let Some((to_name, to_target)) = text
+                .strip_prefix("Self::")
+                .and_then(|name| own_member(name, from, ctx))
+            {
+                out.push(RefDecl {
+                    from_qualified_path: from.to_string(),
+                    to_name,
+                    kind: EdgeKind::References,
+                    to_target,
+                });
+                return;
+            }
             out.push(RefDecl {
                 from_qualified_path: from.to_string(),
                 to_name: text.to_string(),
@@ -1295,7 +1811,7 @@ fn emit_variant_refs(node: Node, source: &[u8], from: &str, out: &mut Vec<RefDec
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        emit_variant_refs(child, source, from, out);
+        emit_variant_refs(child, source, from, ctx, out);
     }
 }
 
@@ -1312,7 +1828,7 @@ fn emit_path_ref(path: Node, source: &[u8], from: &str, ctx: &FileContext, out: 
     ) else {
         return;
     };
-    let (to_name, to_target) = type_qualified_ref(qualifier, name, source, ctx);
+    let (to_name, to_target) = type_qualified_ref(qualifier, name, from, source, ctx);
     out.push(RefDecl {
         from_qualified_path: from.to_string(),
         to_name,
@@ -1324,29 +1840,46 @@ fn emit_path_ref(path: Node, source: &[u8], from: &str, ctx: &FileContext, out: 
 /// The name and target for a path whose qualifier is `qualifier` and whose last segment
 /// is `name` — `store_core::Store` and `open` for `store_core::Store::open`.
 ///
-/// When the qualifier ends in a type (an uppercase segment after at least one module
-/// segment), the type stays with the name (`Store::open`) and only the segments before
-/// it become the module. A path names a type where it's visible, which isn't
-/// necessarily where it's declared: `pub use store::*;` at a crate root lets
-/// `store_core::Store` reach a type indexed under `store_core`'s `store` module, so
-/// reading `Store` as a module segment would demand a module run the declaration's path
-/// doesn't have. The linker matches a type-qualified name anywhere under its module
-/// (see `Resolver::in_module`), which keeps the type as evidence without requiring it
-/// to sit directly in the module the path spells out.
+/// When the qualifier ends in a type (an uppercase segment), the type stays with the name
+/// (`Store::open`) and only the segments before it become the module. A path names a type
+/// where it's visible, which isn't necessarily where it's declared: `pub use store::*;` at
+/// a crate root lets `store_core::Store` reach a type indexed under `store_core`'s `store`
+/// module, so reading `Store` as a module segment would demand a module run the
+/// declaration's path doesn't have. The linker matches a type-qualified name anywhere under
+/// its module (see `Resolver::in_module`), which keeps the type as evidence without
+/// requiring it to sit directly in the module the path spells out.
 fn type_qualified_ref(
     qualifier: Node,
     name: &str,
+    from: &str,
     source: &[u8],
     ctx: &FileContext,
 ) -> (String, RefTarget) {
     let mut segments = Vec::new();
     path_segments(qualifier, source, &mut segments);
-    match segments.as_slice() {
+    path_ref(&segments, name, from, ctx)
+}
+
+/// `type_qualified_ref` for a qualifier already split into segments.
+fn path_ref(segments: &[String], name: &str, from: &str, ctx: &FileContext) -> (String, RefTarget) {
+    match segments {
+        [only] if only == "Self" => {
+            own_member(name, from, ctx).unwrap_or_else(|| (name.to_string(), RefTarget::Opaque))
+        }
+        [type_name] if starts_uppercase(type_name) => {
+            let original = ctx.scope.original_name(type_name);
+            let member = format!("{original}::{name}");
+            match type_target(type_name, ctx) {
+                Some(target) => (member, target),
+                None if STD_TYPES.contains(&type_name.as_str()) => (member, RefTarget::Builtin),
+                None => (member, RefTarget::Opaque),
+            }
+        }
         [module @ .., type_name] if !module.is_empty() && starts_uppercase(type_name) => (
             format!("{type_name}::{name}"),
             qualifier_target(module, ctx),
         ),
-        _ => (name.to_string(), qualifier_target(&segments, ctx)),
+        _ => (format!("::{name}"), qualifier_target(segments, ctx)),
     }
 }
 
@@ -1368,14 +1901,12 @@ fn emit_type_refs(
             let Ok(name) = node.utf8_text(source) else {
                 return;
             };
-            if let target @ (RefTarget::Module(_) | RefTarget::ModuleDefault(_)) =
-                ctx.scope.bare(name)
-            {
+            if let (to_name, to_target @ RefTarget::Module(_)) = bare_ref(name, ctx) {
                 out.push(RefDecl {
                     from_qualified_path: from.to_string(),
-                    to_name: name.to_string(),
+                    to_name,
                     kind: EdgeKind::References,
-                    to_target: target,
+                    to_target,
                 });
             }
         }
@@ -1441,19 +1972,13 @@ fn scan_macro_calls(
                 if sibling.kind() == "token_tree"
                     && sibling.child(0).is_some_and(|c| c.kind() == "(")
                 {
-                    if let Ok(name) = child.utf8_text(source) {
-                        let to_target = if child.kind() == "field_identifier" {
-                            RefTarget::Opaque
-                        } else {
-                            macro_call_target(child, source, ctx)
-                        };
-                        out.push(RefDecl {
-                            from_qualified_path: from.to_string(),
-                            to_name: name.to_string(),
-                            kind: EdgeKind::Calls,
-                            to_target,
-                        });
-                    }
+                    let (to_name, to_target) = macro_ref(child, from, source, ctx);
+                    out.push(RefDecl {
+                        from_qualified_path: from.to_string(),
+                        to_name,
+                        kind: EdgeKind::Calls,
+                        to_target,
+                    });
                 }
             }
         }
@@ -1469,6 +1994,9 @@ fn scan_macro_calls(
 /// `::` or `!` is a qualifier or a macro, and one after `.` is a field or method.
 fn macro_value_ref(ident: Node, source: &[u8], from: &str, ctx: &FileContext) -> Option<RefDecl> {
     let name = ident.utf8_text(source).ok()?;
+    if ctx.bindings.get(name, ident.start_byte()).is_some() {
+        return None;
+    }
     if let Some(next) = ident.next_sibling() {
         let opens_call =
             next.kind() == "token_tree" && next.child(0).is_some_and(|c| c.kind() == "(");
@@ -1481,18 +2009,13 @@ fn macro_value_ref(ident: Node, source: &[u8], from: &str, ctx: &FileContext) ->
         Some(Ok("::")) => true,
         _ => false,
     };
-    let to_target = macro_call_target(ident, source, ctx);
-    if !after_path
-        && !matches!(
-            to_target,
-            RefTarget::Module(_) | RefTarget::ModuleDefault(_)
-        )
-    {
+    let (to_name, to_target) = macro_ref(ident, from, source, ctx);
+    if !after_path && !matches!(to_target, RefTarget::Module(_)) {
         return None;
     }
     Some(RefDecl {
         from_qualified_path: from.to_string(),
-        to_name: name.to_string(),
+        to_name,
         kind: EdgeKind::References,
         to_target,
     })

@@ -28,7 +28,7 @@ pub use graph::{
 };
 pub use indexer::{IndexStats, Indexer};
 pub use linker::{link, Resolver};
-pub use scope::FileScope;
+pub use scope::{Bindings, FileScope};
 pub use workspace::{
     cross_project_matches, CrossProjectMatch, LinkConfidence, Workspace, WorkspaceImpactReport,
     WorkspaceLink, WorkspaceProject,

@@ -1,3 +1,7 @@
-pub fn shared() -> bool {
-    true
+pub struct Target;
+
+impl Target {
+    pub fn shared(&self) -> bool {
+        true
+    }
 }

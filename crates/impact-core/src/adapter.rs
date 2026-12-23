@@ -81,7 +81,7 @@ pub struct SymbolDecl {
 /// bare name on its own is very weak evidence: `prune()` matching exactly one `prune` in
 /// the project does *not* mean the call goes there, and reporting that match as `Exact`
 /// is worse than reporting nothing — it looks authoritative while being wrong.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RefTarget {
     /// The adapter resolved the name to a module: an import/`use` brought it in, it's
     /// declared in this same file, or it's visible from the same package. The string is a
@@ -102,6 +102,19 @@ pub enum RefTarget {
     /// same-file declaration. Still resolved structurally — over-reporting beats missing
     /// a caller — but never as `Exact`.
     Opaque,
+    /// Like `Opaque`, for a method call whose name a built-in type also has (`get`, `map`,
+    /// `items`). With the receiver's type unknown the call is more likely the built-in's
+    /// than the project's, however unique the name is in the project, so it never
+    /// resolves above `Heuristic`.
+    Builtin,
+    /// A member *read* (`order.price`, not called) off a receiver whose type the adapter
+    /// can't tell. It can only be a property or getter, so it resolves to nothing but a
+    /// type's `NodeKind::Field` members, and never as `Exact`.
+    Member,
+    /// The same, in a language where any object can have any property: `res.status` in
+    /// TypeScript is as likely a plain object's as the one class's that declares a
+    /// `status` getter. Never above `Confidence::Heuristic`.
+    Property,
     /// The language has no file-level import that could narrow this name in the first
     /// place — Swift's whole-module namespace, where every top-level symbol is visible
     /// everywhere without ceremony. Structural resolution is then the best evidence
@@ -113,7 +126,11 @@ pub enum RefTarget {
 /// `from_qualified_path` is the containing symbol (e.g. the function a call site is in);
 /// `to_name` is the adapter's best-effort name for the target — a bare identifier, not
 /// necessarily a full qualified path, since resolving it properly against the *project*
-/// is the linker's job. `to_target` is what the adapter could work out about the name
+/// is the linker's job. Two spellings say more than the bare name does. `Type::member` is a
+/// member of a type the adapter could name, which the linker also looks for on the types
+/// that one extends. A leading `::` (`::render`) is a call that can't be a method, because
+/// nothing but a module stands in front of it, so a free function wins over a same-named
+/// method. `to_target` is what the adapter could work out about the name
 /// from its own file: which module an import binds it to, or that it couldn't tell.
 #[derive(Debug, Clone)]
 pub struct RefDecl {
