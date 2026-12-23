@@ -56,7 +56,8 @@ jobs:
           echo "Linux x86_64 SHA256: ${LINUX_CHECKSUM}"
 
       - name: Checkout homebrew-impact
-        uses: actions/checkout@v4
+        # Not v6 or later: create-pull-request before v7.0.9 can't use the credentials they store.
+        uses: actions/checkout@v5
         with:
           repository: AncientiCe/homebrew-impact
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
