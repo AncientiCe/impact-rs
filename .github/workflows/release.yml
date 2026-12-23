@@ -3,7 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      # Full versions only: `v1`, which the GitHub Action is used by, is not a release.
+      - "v*.*.*"
 
 permissions:
   contents: write
