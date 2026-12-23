@@ -294,7 +294,7 @@ It downloads an `impact` release, checks its checksum, and runs everything on th
 
 A chain of calls is only as strong as its weakest step. To see only `exact` matches, use `--min-confidence exact` (or `min_confidence: "exact"` over MCP). To see the chain behind a doubtful INDIRECT entry without reading code, use `--explain`.
 
-How often each tier is right, measured against language servers on eleven open-source projects, is in [scripts/accuracy](scripts/accuracy/README.md).
+How often each tier is right, measured against language servers on fourteen open-source projects, is in [scripts/accuracy](scripts/accuracy/README.md).
 
 ### What it can't see
 
@@ -316,6 +316,8 @@ Go database detection recognizes literal query arguments by method name, includi
 calls through wrappers with the same method names. It reports tables after `FROM`,
 `JOIN`, `INTO`, and `UPDATE`; SQL values and comments are skipped. Query variables,
 constructed SQL, prepared statements, and CTE alias resolution are not followed.
+
+Java isn't read, so callers of Kotlin code in Java files are not listed.
 
 Routes use the same `VERB /path` format in every language, so a Go service and a TypeScript client using the same route can be matched across repositories (see [Cross-project impact](#-cross-project-impact)).
 

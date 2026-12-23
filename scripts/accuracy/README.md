@@ -36,7 +36,22 @@ Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2
 
 cobra, gin and caddy are the projects the Go changes were made on, with other functions. chi and Hugo were only measured afterwards, though a call form missing in an earlier Hugo sample was then added. The two calls of `min` missed in Hugo here have been fixed since, too.
 
-Kotlin, Swift and C++ have not been measured.
+Kotlin, 200 functions per project, seed 2718, measured in Docker on 2026-12-23:
+
+| Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|
+| clikt | 0.13.0 | 75% (658/876) | 87% (174/200) | 72% (252/349) | 14% (230/1651) |
+| | now | 99% (828/837) | 100% (772/775) | 67% (56/83) | none |
+| detekt | 0.13.0 | 71% (310/436) | 97% (130/134) | 75% (144/192) | 8% (35/418) |
+| | now | 100% (456/457) | 99% (389/392) | 82% (67/82) | 0% (0/2) |
+| Moshi | 0.13.0 | 93% (580/621) | 77% (173/225) | 36% (146/411) | 38% (261/681) |
+| | now | 98% (694/710) | 100% (607/607) | 66% (87/131) | 0% (0/11) |
+
+clikt and detekt are the projects the Kotlin changes were made on, with other functions. Moshi was only measured afterwards. Many of its tests are in Java, which `impact` doesn't read: callers there are left out of the table, and with them it finds 78% (694/894).
+
+The two versions index different functions, so their samples differ.
+
+Swift and C++ have not been measured.
 
 ## Running it
 
@@ -47,6 +62,7 @@ It needs Python 3.10 or newer, Git, and these on `PATH`:
 - for Hono and Zod: `npm install -g typescript@5 typescript-language-server` (5.9.3 and 6.1.0)
 - for ripgrep and axum: `rust-analyzer` (0.3.3162) and a Rust toolchain
 - for the Go projects: `gopls` (0.25.0) and a Go toolchain (1.27.5), or Docker, as below
+- for the Kotlin projects: JetBrains' `kotlin-lsp` (271.4960.0) and a JDK (21), or Docker, as below
 
 ```sh
 python scripts/accuracy/measure.py --work /tmp/impact-accuracy
@@ -61,7 +77,9 @@ docker run --rm -v "$PWD:/repo:ro" -v impact-accuracy:/work -e CARGO_TARGET_DIR=
   "cargo build --release --locked -p impact-cli && python3 scripts/accuracy/measure.py --work /work --impact /work/target/release/impact cobra gin caddy chi hugo"
 ```
 
-Each project takes up to about a minute. `--show` prints missed callers and wrong `exact` results. `--seed` picks other functions. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
+`kotlin.Dockerfile` does the same for `clikt detekt moshi`. The Kotlin server runs the Gradle build of the projects it loads, which can take several minutes the first time.
+
+Each other project takes up to about a minute. `--show` prints missed callers and wrong `exact` results. `--seed` picks other functions. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
 
 ## What counts
 
@@ -72,6 +90,8 @@ Each project takes up to about a minute. `--show` prints missed callers and wron
 - Functions written inside a `macro_rules!` are left out, because rust-analyzer lists no references to them. (0.13.0 doesn't index any.)
 - For Hono and Zod, methods that override or are overridden are left out (19 and 36 here), because the TypeScript server answers for all of them at once.
 - For Go, methods that implement an interface's method, and those of an interface something implements, are left out (between 6 and 127 per project here), because `gopls` answers for all of them at once.
+- For Kotlin, methods that override or are overridden are left out (between 119 and 125 per project here), because the Kotlin server counts a call of an override as a call of the overridden method.
+- Callers of Kotlin code in Java files are left out, because `impact` doesn't read Java.
 - Callers in chi's `_examples/` are not checked, because `gopls` doesn't load it. Functions only built with a tag that isn't set are left out.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.
 

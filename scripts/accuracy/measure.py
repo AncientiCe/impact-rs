@@ -27,11 +27,13 @@ SERVERS = {
     "typescript": ["typescript-language-server", "--stdio"],
     "rust-analyzer": ["rust-analyzer"],
     "gopls": ["gopls"],
+    "kotlin-lsp": ["kotlin-lsp", "--stdio"],
 }
 LANGUAGES = {
     ".py": "python",
     ".rs": "rust",
     ".go": "go",
+    ".kt": "kotlin",
     ".ts": "typescript",
     ".tsx": "typescriptreact",
     ".js": "javascript",
@@ -86,6 +88,8 @@ class LanguageServer:
                 "cargo": {"features": "all", "targetDir": str(work / "rust-analyzer")},
             }
         self.quiescent = False
+        self.imported = False
+        self.busy = set()
         self.request(
             "initialize",
             {
@@ -94,6 +98,7 @@ class LanguageServer:
                 "workspaceFolders": [{"uri": root.as_uri(), "name": root.name}],
                 "capabilities": {
                     "workspace": {"configuration": True, "workspaceFolders": True},
+                    "window": {"workDoneProgress": name == "kotlin-lsp"},
                     "experimental": {"serverStatusNotification": True},
                 },
                 "initializationOptions": options,
@@ -101,6 +106,8 @@ class LanguageServer:
         )
         self.send({"method": "initialized", "params": {}})
         while self.is_rust and not self.quiescent:
+            self.handle(self.receive())
+        while name == "kotlin-lsp" and (self.busy or not self.imported):
             self.handle(self.receive())
 
     def send(self, message):
@@ -131,6 +138,17 @@ class LanguageServer:
         """Answers what the server asks of its editor, and notes when it has loaded."""
         if message.get("method") == "experimental/serverStatus":
             self.quiescent = message["params"]["quiescent"]
+        if message.get("method") == "$/progress":
+            token, value = message["params"]["token"], message["params"]["value"]
+            if value["kind"] == "begin":
+                self.busy.add(token)
+            elif value["kind"] == "end":
+                self.busy.discard(token)
+        if message.get("method") == "intellij/workspaceImportState":
+            state = message["params"]
+            if any(folder["status"] == "FAILED" for folder in state["folders"]):
+                sys.exit("The language server could not import the project's build.")
+            self.imported = state["phase"] == "FINISHED"
         if "method" in message and "id" in message:
             result = None
             if message["method"] == "workspace/configuration":
@@ -260,7 +278,9 @@ class Project:
             line = lines[number]
             if line.lstrip().startswith(("//", "#", "@", "*", "/*")):
                 continue
-            if match := re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", line):
+            # Kotlin may name a type or a parameter in front: `fun Config.config(`.
+            call = r"\s*\(" if symbol.file.endswith(".kt") else ""
+            if match := re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$]){call}", line):
                 return number, len(line[: match.start()].encode("utf-16-le")) // 2
         return None
 
@@ -283,6 +303,8 @@ class Project:
         if file.endswith(".go"):
             return False  # Go imports packages, never what is in them.
         lines = self.lines(file)
+        if file.endswith((".kt", ".kts")):
+            return lines[line - 1].lstrip().startswith("import ")
         for number in range(line - 1, max(-1, line - 60), -1):
             text = lines[number].strip()
             if re.match(
@@ -296,6 +318,13 @@ class Project:
                 return False
         return False
 
+    def is_override(self, function, position):
+        """Whether a Kotlin function, whose name is at `position`, overrides another."""
+        line, column = position
+        written = self.lines(function.file)[function.line - 1 : line + 1]
+        written[-1] = written[-1][:column]
+        return bool(re.search(r"\boverride\b[\w\s]*\bfun\b", "\n".join(written)))
+
     def is_declaration(self, name, file, line):
         """Whether a line declares a function of this name, such as an override.
 
@@ -308,6 +337,11 @@ class Project:
             )
         text = self.lines(file)[line - 1]
         name = re.escape(name)
+        if file.endswith((".kt", ".kts")):
+            # `test("x") {` is a call there.
+            own = re.search(rf"\bfun\s+(<.*?>\s*)?([\w<>?, ]+\.)*{name}\s*\(", text)
+            # `fun close(cart: Cart) = close(cart.id)` also calls another one.
+            return bool(own) and not re.search(rf"(?<!\w){name}\s*\(", text[own.end() :])
         modifiers = (
             r"(?:(?:public|private|protected|abstract|override|static|async|readonly|get|set"
             r"|export|declare|function|default|def|fn|pub)\s+)+"
@@ -337,6 +371,7 @@ class Score:
         self.functions = 0
         self.families = 0
         self.unanswered = 0
+        self.in_java = set()
         self.callers = 0
         self.found = 0
         self.right = collections.Counter()
@@ -349,8 +384,11 @@ class Score:
         listed = project.callers[function.id]
         uses = []
         for file, line in references:
+            if file.endswith(".java"):
+                self.in_java.add((function.id, file, line))  # `impact` doesn't read Java.
+                continue
             # `*` continues a block comment, but starts an assignment in Go: `*list = more()`.
-            marks = "//" if file.endswith(".go") else ("//", "*")
+            marks = "//" if file.endswith(".go") else ("//", "*", "/*")
             comment = project.lines(file)[line - 1].lstrip().startswith(marks)
             if (
                 not comment
@@ -440,10 +478,18 @@ def measure(name, settings, args):
                 or not re.fullmatch(r"[A-Za-z_]\w*", short)
                 or project.is_in_macro(function)
                 or (settings["server"] == "gopls" and not function.file.endswith(".go"))
+                or (settings["server"] == "kotlin-lsp" and not function.file.endswith(".kt"))
             ):
                 continue
             position = project.declaration(function)
             if position is None:
+                continue
+            if settings["server"] == "kotlin-lsp" and (
+                project.is_override(function, position)
+                or server.is_interchangeable(function.file, *position)
+            ):
+                # It counts calls of an override as calls of the overridden method.
+                score.families += 1
                 continue
             try:
                 declaration = project.lines(function.file)[function.line - 1]
@@ -476,6 +522,8 @@ def measure(name, settings, args):
     print("| " + " | ".join(cells) + " |", flush=True)
     if score.families:
         print(f"{name}: skipped {score.families} overriding or implementing methods", file=sys.stderr)
+    if score.in_java:
+        print(f"{name}: skipped {len(score.in_java)} references in Java files", file=sys.stderr)
     if score.unanswered:
         print(f"{name}: skipped {score.unanswered} functions not in the build", file=sys.stderr)
     for title, found in (("missed", score.misses), ("wrong exact", score.wrong)):

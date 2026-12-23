@@ -55,5 +55,20 @@
     "url": "https://github.com/gohugoio/hugo",
     "commit": "d15d5cb464d7c656f1c7e379dc2c15624222cc54",
     "server": "gopls"
+  },
+  "clikt": {
+    "url": "https://github.com/ajalt/clikt",
+    "commit": "2abee8970c351100a07a7ea5f627fda56088b115",
+    "server": "kotlin-lsp"
+  },
+  "detekt": {
+    "url": "https://github.com/detekt/detekt",
+    "commit": "ba9a8ac639612dd05deb1179ae877c67c629402e",
+    "server": "kotlin-lsp"
+  },
+  "moshi": {
+    "url": "https://github.com/square/moshi",
+    "commit": "fda59acd68a0fc884c16f659fcaa899d67d3e7ec",
+    "server": "kotlin-lsp"
   }
 }
