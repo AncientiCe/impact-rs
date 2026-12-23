@@ -4,6 +4,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
 ### Added
 
 - The GitHub Action has a `v1` tag: `uses: AncientiCe/impact-rs@v1`.
@@ -47,7 +49,6 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
   `exact`, where most were `probable` or `heuristic` guesses by name. On 200 functions each of
   four projects, the callers listed as `heuristic` went from 1,044 to 36, while the share of
   real callers found went from 93-100% to 100%.
-
 - Swift and C++: a name goes to what the code there can see: a member of the types around it
   or of what they extend, a function outside every type, or a member of the type or namespace
   in front of it. Together with the changes below, on 200 functions each of six projects, the
@@ -55,6 +56,7 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 - Swift and C++: overloads are separate symbols, shown as `Cart::index[(of:)]` and
   `Block::Read[(int,int)]`. A call goes to those that take its argument labels, or in C++ as
   many arguments as it has. `Cart::index` in `--change` still means all of them.
+- An index built by an earlier version is rebuilt on the next `impact index`.
 
 ### Fixed
 
