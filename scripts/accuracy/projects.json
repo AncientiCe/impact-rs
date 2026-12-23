@@ -1,0 +1,33 @@
+{
+  "httpx": {
+    "url": "https://github.com/encode/httpx",
+    "commit": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+    "server": "pyright"
+  },
+  "flask": {
+    "url": "https://github.com/pallets/flask",
+    "commit": "49943b5a94413a530761350f04e896f76e8d620e",
+    "server": "pyright"
+  },
+  "hono": {
+    "url": "https://github.com/honojs/hono",
+    "commit": "602ee7762c7fe2e1152a64ab963fdd38f190c0a7",
+    "server": "typescript"
+  },
+  "zod": {
+    "url": "https://github.com/colinhacks/zod",
+    "commit": "03e2223d5bdf5c0ff97d2eeb59ce9aa608d10c4a",
+    "server": "typescript"
+  },
+  "ripgrep": {
+    "url": "https://github.com/BurntSushi/ripgrep",
+    "commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "server": "rust-analyzer"
+  },
+  "axum": {
+    "url": "https://github.com/tokio-rs/axum",
+    "commit": "6627d33b94464b7393b243dc6ed6d928e4a2e4e7",
+    "server": "rust-analyzer",
+    "not_loaded": ["examples/", "axum-macros/tests/"]
+  }
+}

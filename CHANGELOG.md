@@ -7,6 +7,7 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 ### Added
 
 - The GitHub Action has a `v1` tag: `uses: AncientiCe/impact-rs@v1`.
+- `scripts/accuracy` measures `impact` against language servers on six open-source projects.
 
 ### Fixed
 
@@ -15,10 +16,11 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 ## [0.13.0] - 2026-12-23
 
 Every entry below comes from comparing `impact` with each language's own tooling
-(rust-analyzer, Pyright, the TypeScript language server) on ripgrep, axum, httpx, Flask,
-Hono and Zod: 200 symbols each. The share of real callers found went from 54% to 97% on
-httpx, 51% to 96% on Flask, 77% to 98% on axum, 82% to 98% on Hono, 85% to 97% on Zod and
-96% to 99% on ripgrep.
+(rust-analyzer, Pyright, the TypeScript language server) on open-source projects. On 200
+functions per project, the share of real callers found went from 65% to 98% on httpx, 58%
+to 97% on Flask, 77% to 95% on Hono, 79% to 97% on Zod, 94% to 97% on ripgrep and 80% to
+99% on axum. (Corrected after the release: the figures first given here came from the
+functions the fixes were made on. These come from a new sample. See `scripts/accuracy`.)
 
 ### Added
 

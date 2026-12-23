@@ -294,6 +294,8 @@ It downloads an `impact` release, checks its checksum, and runs everything on th
 
 A chain of calls is only as strong as its weakest step. To see only `exact` matches, use `--min-confidence exact` (or `min_confidence: "exact"` over MCP). To see the chain behind a doubtful INDIRECT entry without reading code, use `--explain`.
 
+How often each tier is right, measured against language servers on six open-source projects, is in [scripts/accuracy](scripts/accuracy/README.md).
+
 ### What it can't see
 
 `impact` only sees what is written out in the source. A call made through a registry or selector (`getSelectors(state).canSchedule(...)`), or a method called on a value whose type isn't stated nearby, produces no edge or only a `heuristic` one. **An empty or short report does not prove nothing uses a symbol.** Search for the name with `grep` before you treat a change as safe. If you confirm that `impact` missed something or reported something that isn't there, please [report it](#found-a-wrong-result).
