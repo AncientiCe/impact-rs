@@ -4,6 +4,55 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+Every entry below comes from comparing `impact` with each language's own tooling
+(rust-analyzer, Pyright, the TypeScript language server) on ripgrep, axum, httpx, Flask,
+Hono and Zod: 200 symbols each. The share of real callers found went from 54% to 97% on
+httpx, 51% to 96% on Flask, 77% to 98% on axum, 82% to 98% on Hono, 85% to 97% on Zod and
+96% to 99% on ripgrep.
+
+### Added
+
+- Classes and interfaces: extending or implementing one is now a dependency on it, a method
+  a class inherits resolves to the class that declares it, and a call through an interface
+  or base class reaches the methods that implement it, as `probable`. (TypeScript, Python)
+- Constructing a class (`new Order()`, `Order()`) is now a dependency on the class and on
+  its constructor. (TypeScript, Python)
+- Reading a getter or `@property` is now a dependency on it. (TypeScript, Python)
+- A function or class used as a value (a callback, a decorator, a type annotation, an
+  object property) is now a dependency on it. (TypeScript, Python, and in more places than
+  before in Rust)
+- The type of a parameter, local variable or field, where the code states it, now decides
+  which type's method a call reaches. (Rust, TypeScript, Python)
+- TypeScript: imports of a monorepo's own packages by name (`@shop/core`) resolve to the
+  package's `src/`, and `export * as ns` and `export { ns }` are followed.
+- Python: names a package's `__init__.py` imports are followed to where they are defined.
+
+### Changed
+
+- A method call on a receiver of unknown type whose name a built-in type also has (`get`,
+  `map`, `items`, `push`) is now `heuristic` even when the project has one method of that
+  name. It used to be `probable`, and was usually wrong.
+- An index built by an earlier version is rebuilt on the next `impact index`.
+
+### Fixed
+
+- `impact diff` counted a diff's unchanged context lines as changes, so with a plain
+  `git diff` the functions next to a change were reported as changed themselves, and left
+  out of the callers.
+- `impact diff` on a line inside a method no longer counts the whole class as changed.
+- Rust: a crate in a folder of its own name (`axum/` holding `axum`) lost the calls between
+  its own modules.
+- Rust: `self.method()`, `Self::f()`, `Type::<T>::f()`, calls in match guards and in
+  macros, imports inside functions, and re-exports of other crates (`pub use grep_printer
+  as printer`) resolve.
+- TypeScript: calls inside a closure bound to a local (`const make = () => build()` in a
+  `describe` block) were dropped.
+- TypeScript: abstract classes were not indexed, and neither were class fields holding an
+  arrow function as methods.
+- TypeScript: a default import of a module without a default export matched the default
+  exports of the modules below it.
+- Python: calls inside a nested `def` or a lambda belong to the function around it.
+
 ## [0.12.11] - 2026-12-23
 
 ### Added

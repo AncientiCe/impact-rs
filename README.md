@@ -289,14 +289,14 @@ It downloads an `impact` release, checks its checksum, and runs everything on th
 | Tier | Meaning | Shown as |
 |---|---|---|
 | `exact` | An import, a declared field or variable type, or a declaration in the same file ties every step back to the target. | no tag |
-| `probable` | At least one step matched only by a name that is unique in the project. | `[probable]` |
-| `heuristic` | At least one step matched a name shared by several symbols, so it might be one of the others. | `[heuristic]` |
+| `probable` | At least one step matched only by a name that is unique in the project, or goes through an interface or base class the target implements. | `[probable]` |
+| `heuristic` | At least one step matched a name shared by several symbols, or by a built-in type's method (`get`, `map`), so it might be one of the others. | `[heuristic]` |
 
 A chain of calls is only as strong as its weakest step. To see only `exact` matches, use `--min-confidence exact` (or `min_confidence: "exact"` over MCP). To see the chain behind a doubtful INDIRECT entry without reading code, use `--explain`.
 
 ### What it can't see
 
-`impact` only sees calls written out in the source. A call made through a registry or selector (`getSelectors(state).canSchedule(...)`), or a function passed as a value instead of called (`transform: camelizeOrder`), produces no edge. **An empty or short report does not prove nothing uses a symbol.** Search for the name with `grep` before you treat a change as safe. If you confirm that `impact` missed something or reported something that isn't there, please [report it](#found-a-wrong-result).
+`impact` only sees what is written out in the source. A call made through a registry or selector (`getSelectors(state).canSchedule(...)`), or a method called on a value whose type isn't stated nearby, produces no edge or only a `heuristic` one. **An empty or short report does not prove nothing uses a symbol.** Search for the name with `grep` before you treat a change as safe. If you confirm that `impact` missed something or reported something that isn't there, please [report it](#found-a-wrong-result).
 
 ## 🧩 Language support
 
