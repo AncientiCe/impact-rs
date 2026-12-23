@@ -4,6 +4,10 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- The GitHub Action has a `v1` tag: `uses: AncientiCe/impact-rs@v1`.
+
 ### Fixed
 
 - The GitHub Action works on Windows runners. It needed `unzip`, which they don't have.

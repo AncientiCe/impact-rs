@@ -252,7 +252,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: AncientiCe/impact-rs@master
+      - uses: AncientiCe/impact-rs@v1
 ```
 
 It downloads an `impact` release, checks its checksum, and runs everything on the runner. There are releases for Linux, macOS and x64 Windows runners.
