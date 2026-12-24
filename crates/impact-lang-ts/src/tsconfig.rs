@@ -5,8 +5,13 @@
 //! config elsewhere, often inside `node_modules`) is not followed — good enough for
 //! structural blast-radius, not a claim of running `tsc`'s real module resolver.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+use serde_json::Value;
+
+use crate::imports::join_relative;
 
 /// One `paths` entry, already split around its pattern's single `*` (tsconfig allows at
 /// most one per pattern/target). `has_wildcard` distinguishes an exact pattern (`"utils"`)
@@ -68,7 +73,7 @@ pub fn load_path_aliases(project_root: &Path) -> Vec<PathAlias> {
     // `join_relative` already treats a bare "." as a no-op, same as a real `cd .` would —
     // reusing it here (against an empty starting point) avoids re-deriving that rule and
     // avoids a literal "." leaking into every resolved alias when baseUrl is unset.
-    let normalized_base = super::join_relative(&[], base_url);
+    let normalized_base = join_relative(&[], base_url);
     let base_segments: Vec<&str> = normalized_base
         .split('/')
         .filter(|s| !s.is_empty())
@@ -83,7 +88,7 @@ pub fn load_path_aliases(project_root: &Path) -> Vec<PathAlias> {
         .filter_map(|(pattern, targets)| {
             let target = targets.as_array()?.first()?.as_str()?;
             let (pattern_prefix, pattern_suffix, has_wildcard) = split_wildcard(pattern);
-            let resolved_target = super::join_relative(&base_segments, target);
+            let resolved_target = join_relative(&base_segments, target);
             let (target_prefix, target_suffix, target_has_wildcard) =
                 split_wildcard(&resolved_target);
             Some(PathAlias {
@@ -109,12 +114,45 @@ pub fn load_path_aliases(project_root: &Path) -> Vec<PathAlias> {
 /// (`packages/group/name`).
 const PACKAGE_DEPTH: usize = 3;
 
+/// A `package.json` and the directory it is in.
+pub struct Manifest {
+    content: Value,
+    dir: String,
+    /// Where its sources are.
+    sources: String,
+}
+
+pub fn load_manifests(project_root: &Path) -> Vec<Manifest> {
+    let mut manifests = Vec::new();
+    find_manifests(project_root, "", PACKAGE_DEPTH, &mut manifests);
+    manifests.sort_by(|a, b| a.dir.cmp(&b.dir));
+    manifests
+}
+
+/// The packages that these say the project depends on, without its own.
+pub fn dependencies(manifests: &[Manifest]) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for manifest in manifests {
+        for kind in ["dependencies", "devDependencies", "peerDependencies"] {
+            let listed = manifest.content[kind].as_object().into_iter().flatten();
+            found.extend(listed.map(|(name, _)| name.clone()));
+        }
+    }
+    for manifest in manifests {
+        found.remove(manifest.content["name"].as_str().unwrap_or_default());
+    }
+    found
+}
+
 /// The project's own packages, as aliases: in a monorepo `import { x } from '@shop/core'`
 /// reaches `packages/core`, not `node_modules`. A package's sources are taken to be in its
 /// `src/` when it has one. What its manifest's `exports` maps where isn't read.
-pub fn load_workspace_packages(project_root: &Path) -> Vec<PathAlias> {
-    let mut packages = Vec::new();
-    find_packages(project_root, "", PACKAGE_DEPTH, &mut packages);
+pub fn workspace_packages(manifests: &[Manifest]) -> Vec<PathAlias> {
+    let named = manifests.iter().filter_map(|m| {
+        let name = m.content["name"].as_str()?;
+        Some((name.to_string(), m.sources.clone()))
+    });
+    let mut packages: Vec<(String, String)> = named.collect();
     // `@shop/core-utils/x` must not be read as a path into `@shop/core`, and the wildcard
     // includes the slash, so the order only has to be stable.
     packages.sort();
@@ -145,12 +183,11 @@ pub fn load_workspace_packages(project_root: &Path) -> Vec<PathAlias> {
         .collect()
 }
 
-fn find_packages(root: &Path, dir: &str, depth: usize, out: &mut Vec<(String, String)>) {
+fn find_manifests(root: &Path, dir: &str, depth: usize, out: &mut Vec<Manifest>) {
     let here = root.join(dir);
-    let name = fs::read_to_string(here.join("package.json"))
+    let content = fs::read_to_string(here.join("package.json"))
         .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|manifest| Some(manifest["name"].as_str()?.to_string()));
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let join = |child: &str| {
         if dir.is_empty() {
             child.to_string()
@@ -158,13 +195,17 @@ fn find_packages(root: &Path, dir: &str, depth: usize, out: &mut Vec<(String, St
             format!("{dir}/{child}")
         }
     };
-    if let Some(name) = name {
+    if let Some(content) = content {
         let sources = if here.join("src").is_dir() {
             join("src")
         } else {
             dir.to_string()
         };
-        out.push((name, sources));
+        out.push(Manifest {
+            content,
+            dir: dir.to_string(),
+            sources,
+        });
     }
     if depth == 0 {
         return;
@@ -178,7 +219,7 @@ fn find_packages(root: &Path, dir: &str, depth: usize, out: &mut Vec<(String, St
             name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target");
         // `file_type` doesn't follow links, so a linked workspace can't loop.
         if !is_skipped && entry.file_type().is_ok_and(|t| t.is_dir()) {
-            find_packages(root, &join(&name), depth - 1, out);
+            find_manifests(root, &join(&name), depth - 1, out);
         }
     }
 }

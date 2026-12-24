@@ -56,9 +56,8 @@ fn query(cache_dir: &Path, file: &str) -> Value {
 /// `target.ts` exports `doWork`; `consumer.ts`'s top-level `outer` declares a nested
 /// `const helper = () => { doWork() }` and calls it. Querying `target.ts` should surface
 /// `consumer::helper` (not `consumer::outer`) as the DIRECT caller, since that's where the
-/// call site textually lives — and `consumer::outer` as an INDIRECT caller (`Probable`,
-/// since `helper()` is a bare call with no import/type evidence tying it — this project's
-/// resolver never marks a bare name `Exact`), since it calls `helper`.
+/// call site textually lives — and `consumer::outer` as an INDIRECT caller, since it calls
+/// `helper` (`Exact`: the name can only be the one declared around the call).
 #[test]
 fn nested_named_helper_functions_are_resolved() {
     let cache_dir = tempfile::tempdir().unwrap();
@@ -76,7 +75,7 @@ fn nested_named_helper_functions_are_resolved() {
     assert_eq!(
         report["indirect"],
         serde_json::json!([
-            {"path": "consumer::outer", "file": "consumer.ts", "line": 3, "confidence": "Probable"},
+            {"path": "consumer::outer", "file": "consumer.ts", "line": 3, "confidence": "Exact"},
         ])
     );
 }
