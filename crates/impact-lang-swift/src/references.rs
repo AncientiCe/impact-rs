@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use impact_core::receivers::Value;
+use impact_core::receivers::{Argument, Handed, Value};
 use impact_core::visible::{Given, Place, Use};
 use impact_core::{EdgeKind, FileAst, NodeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
@@ -85,6 +85,9 @@ pub(crate) struct Around<'t> {
     locals: Locals<'t>,
 }
 
+/// What a call gives, and the same as far as its type can be found.
+type Call = (Vec<Given>, Vec<Argument>);
+
 type Locals<'t> = Rc<HashMap<&'t str, bool>>;
 
 pub(crate) struct Reader<'t> {
@@ -111,6 +114,27 @@ impl<'t> Reader<'t> {
         place: Place,
         given: Option<Vec<Given>>,
     ) {
+        self.refer_with(around, kind, name, place, given.map(|g| (g, Vec::new())));
+    }
+
+    fn refer_with(
+        &mut self,
+        around: &Around<'t>,
+        kind: EdgeKind,
+        name: &str,
+        place: Place,
+        call: Option<Call>,
+    ) {
+        let (given, arguments) = call.unzip();
+        let is_telling = |argument: &Argument| *argument != Argument::Value(Value::Unknown);
+        let arguments = arguments.filter(|arguments| arguments.iter().any(is_telling));
+        let handed = arguments.map(|arguments| {
+            Box::new(Handed {
+                arguments,
+                types: around.types.clone(),
+                is_converting: false,
+            })
+        });
         self.found.push(RefDecl {
             from_qualified_path: around.symbol.to_string(),
             to_name: name.trim_matches('`').to_string(),
@@ -119,6 +143,7 @@ impl<'t> Reader<'t> {
                 module: self.module.clone(),
                 place,
                 given,
+                handed,
             }),
         });
     }
@@ -238,7 +263,11 @@ impl<'t> Reader<'t> {
         }
         let named = child_of_kind(node, "user_type").and_then(|named| self.type_name(named));
         if let Some(named) = named {
-            let given = given.into_iter().map(|(given, _)| given).collect();
+            let given = given.into_iter().map(|(given, argument)| {
+                let unknown = Argument::Value(Value::Unknown);
+                (given, argument.map_or(unknown, |a| self.argument(a)))
+            });
+            let given = given.unzip();
             self.construct(&named, given, around);
         }
     }
@@ -249,7 +278,7 @@ impl<'t> Reader<'t> {
         &mut self,
         node: Node<'t>,
         whole: Node<'t>,
-        given: Option<Vec<Given>>,
+        given: Option<Call>,
         around: &Around<'t>,
     ) {
         let Some(mut named) = node.child_by_field_name("target") else {
@@ -263,8 +292,7 @@ impl<'t> Reader<'t> {
                 return;
             };
             if is_call(named) {
-                let own = arguments(rest, self.source).into_iter();
-                given = Some(own.map(|(given, _)| given).collect());
+                given = Some(self.given(rest));
             }
             for part in rest {
                 self.read(*part, around);
@@ -276,13 +304,13 @@ impl<'t> Reader<'t> {
             Some(_) => EdgeKind::Calls,
             None => EdgeKind::References,
         };
-        let is_labelled = given.iter().flatten().any(is_labelled);
+        let is_labelled = given.iter().any(|(given, _)| given.iter().any(is_labelled));
         let place = match self.wanted(whole) {
             // Every type has one of these.
             Value::Unknown if name == "init" && !is_labelled => return,
             of => on(of, name, around),
         };
-        self.refer(around, kind, name, place, given);
+        self.refer_with(around, kind, name, place, given);
     }
 
     /// `cart.total`, read or handed on.
@@ -358,18 +386,17 @@ impl<'t> Reader<'t> {
         let Some((callee, behind)) = taken_apart(node) else {
             return;
         };
-        let given = arguments(&behind, self.source).into_iter();
-        let given: Vec<Given> = given.map(|(given, _)| given).collect();
+        let given = self.given(&behind);
         let callee = self.called(callee, around);
         match callee.kind() {
             "simple_identifier" => {
                 let name = text(callee, self.source);
-                let is_labelled = given.iter().any(is_labelled);
+                let is_labelled = given.0.iter().any(is_labelled);
                 if let Some(named) = self.type_name(callee) {
                     self.construct(&named, given, around);
                 } else if is_labelled || around.locals.get(name) != Some(&true) {
                     let place = Place::Bare(around.types.clone());
-                    self.refer(around, EdgeKind::Calls, name, place, Some(given));
+                    self.refer_with(around, EdgeKind::Calls, name, place, Some(given));
                 }
             }
             "navigation_expression" => match (self.type_name(callee), self.parts(callee)) {
@@ -378,7 +405,7 @@ impl<'t> Reader<'t> {
                     let place = self.place(of, name, around);
                     // `type(of: cart).init(...)` says nothing about the type.
                     if name != "init" || !matches!(place, Place::Unknown) {
-                        self.refer(around, EdgeKind::Calls, name, place, Some(given));
+                        self.refer_with(around, EdgeKind::Calls, name, place, Some(given));
                     }
                     self.receiver(of, around);
                 }
@@ -398,7 +425,7 @@ impl<'t> Reader<'t> {
     }
 
     /// `Cart(rows: rows)`: a use of the type, which the linker follows to its initializer.
-    fn construct(&mut self, named: &str, given: Vec<Given>, around: &Around<'t>) {
+    fn construct(&mut self, named: &str, given: Call, around: &Around<'t>) {
         let named = match (named, around.types.first()) {
             ("Self", Some(own)) => own.as_str(),
             _ => named,
@@ -407,7 +434,14 @@ impl<'t> Reader<'t> {
             Some((outer, name)) => (Place::Named(outer.to_string()), name),
             None => (Place::Bare(around.types.clone()), named),
         };
-        self.refer(around, EdgeKind::Calls, name, place, Some(given));
+        self.refer_with(around, EdgeKind::Calls, name, place, Some(given));
+    }
+
+    fn given(&self, behind: &[Node<'t>]) -> Call {
+        let given = arguments(behind, self.source).into_iter();
+        given
+            .map(|(given, argument)| (given, self.argument(argument)))
+            .unzip()
     }
 
     /// What is really called. In `a + b(1)` and `!b(1)` the grammar puts everything in front

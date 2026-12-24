@@ -4,13 +4,13 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use impact_core::receivers::{Fact, Says, Value, Written};
+use impact_core::receivers::{Argument, Fact, Says, Value, Written};
 use impact_core::visible::Given;
 use impact_core::{EdgeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::references::{
-    arguments, attribute_arguments, really_called, taken_apart, Around, Reader,
+    arguments, attribute_arguments, is_implicit, really_called, taken_apart, Around, Reader,
 };
 use crate::{child_of_kind, declared_name, first_identifier, is_call, named_children, parameters};
 use crate::{text, Parameter};
@@ -86,6 +86,13 @@ impl<'t> Types<'t> {
         self.generics.extend(own);
     }
 
+    /// Looks at the type parameters from outside, where a call decides what they stand for.
+    fn leave_open(&mut self) {
+        for (_, bound) in &mut self.generics {
+            *bound = Written::AnyOf(Box::new(bound.clone()));
+        }
+    }
+
     pub(crate) fn written(&self, node: Node<'t>) -> Written {
         let first = |node: Node<'t>| match named_children(node).last() {
             Some(inner) => self.written(*inner),
@@ -122,15 +129,42 @@ impl<'t> Types<'t> {
             }
             "function_type" => {
                 let takes = node.child_by_field_name("params");
-                let takes = takes.map(named_children).into_iter().flatten();
-                let takes = takes.filter(|item| item.kind() == "tuple_type_item");
-                Written::Function(takes.map(first).collect(), Box::new(first(node)))
+                let is_list = takes.is_some_and(|takes| takes.kind() == "tuple_type");
+                let takes = match attribute_before(node).filter(|_| !is_list) {
+                    Some(attribute) => {
+                        let given = named_children(attribute).into_iter().skip(1);
+                        given.map(|part| self.written_as_value(part)).collect()
+                    }
+                    None => {
+                        let takes = takes.map(named_children).into_iter().flatten();
+                        let takes = takes.filter(|item| item.kind() == "tuple_type_item");
+                        takes.map(first).collect()
+                    }
+                };
+                Written::Function(takes, Box::new(first(node)))
             }
             "protocol_composition_type" => {
                 let parts = named_children(node).into_iter();
                 Written::All(parts.map(|part| self.written(part)).collect())
             }
             "existential_type" | "opaque_type" | "type_annotation" => first(node),
+            _ => Written::Unknown,
+        }
+    }
+
+    /// A type that the grammar takes for an expression.
+    fn written_as_value(&self, node: Node<'t>) -> Written {
+        match node.kind() {
+            "simple_identifier" => self.by_name(text(node, self.source)),
+            "navigation_expression" => {
+                Written::Named(text(node, self.source).replace('.', "::"), Vec::new())
+            }
+            "array_literal" => match &named_children(node)[..] {
+                [element] => {
+                    Written::Named("Array".to_string(), vec![self.written_as_value(*element)])
+                }
+                _ => Written::Unknown,
+            },
             _ => Written::Unknown,
         }
     }
@@ -162,6 +196,14 @@ impl<'t> Types<'t> {
             _ => Written::Named(path.join("::"), arguments),
         }
     }
+}
+
+/// The attribute right in front of a type. In `@escaping (Row) async -> Void` the grammar
+/// takes what the function is given for what the attribute is.
+fn attribute_before(of: Node) -> Option<Node> {
+    let modifiers = of.prev_named_sibling()?;
+    let attribute = named_children(modifiers).pop()?;
+    (attribute.kind() == "attribute").then_some(attribute)
 }
 
 /// The type a function says it gives.
@@ -223,6 +265,7 @@ impl<'t> Reader<'t> {
                 let (name, gives) = match node.kind() {
                     "init_declaration" => ("init", Value::Own),
                     kind => {
+                        types.leave_open();
                         let gives = result(node).map(|of| Value::Of(types.written(of)));
                         let name = match kind {
                             "subscript_declaration" => "subscript",
@@ -384,6 +427,12 @@ impl<'t> Reader<'t> {
                 library("String")
             }
             "integer_literal" => library("Int"),
+            "range_expression" if node.child_by_field_name("end").is_some() => {
+                match text(node, self.source).contains("..<") {
+                    true => library("Range"),
+                    false => library("ClosedRange"),
+                }
+            }
             "real_literal" => library("Double"),
             "array_literal" => match node.child_by_field_name("element") {
                 Some(first) => Value::List(Box::new(self.value(first, depth, fuel))),
@@ -858,7 +907,7 @@ impl<'t> Reader<'t> {
                     });
                 }
                 _ if is_call(around) => {
-                    return match self.argument(around, closure, outer, fuel) {
+                    return match self.argument_of(around, closure, outer, fuel) {
                         Some((to, given, argument)) => Value::Given {
                             to: Box::new(to),
                             given,
@@ -876,8 +925,81 @@ impl<'t> Reader<'t> {
         Value::Unknown
     }
 
+    /// What a call gives, read right now.
+    pub(crate) fn argument(&self, node: Node<'t>) -> Argument {
+        let literal = |name: &str| Argument::Literal(name.to_string());
+        let unknown = || Argument::Value(Value::Unknown);
+        let inner = |field: &str| match node.child_by_field_name(field) {
+            Some(inner) => self.argument(inner),
+            None => unknown(),
+        };
+        let written = text(node, self.source);
+        match node.kind() {
+            "value_argument" => inner("value"),
+            "lambda_literal" => Argument::Closure(self.named_by(node)),
+            "line_string_literal" | "multi_line_string_literal" | "raw_string_literal" => {
+                literal("String")
+            }
+            "integer_literal" => literal("Int"),
+            "real_literal" => literal("Double"),
+            "boolean_literal" => literal("Bool"),
+            "dictionary_literal" => literal("Dictionary"),
+            "array_literal" => match node.child_by_field_name("element") {
+                Some(first) => Argument::List(Box::new(self.argument(first))),
+                None => literal("Array"),
+            },
+            "navigation_expression" => match self.path(node) {
+                Some(names) => Argument::Path(names),
+                None => Argument::Value(self.value_here(node)),
+            },
+            "prefix_expression" if is_implicit(node) => implied(node, false, self.source),
+            // `-1` and `&row` are what is behind the sign.
+            "prefix_expression" if written.starts_with(['-', '&']) => inner("target"),
+            "prefix_expression" if written.starts_with('!') => literal("Bool"),
+            "tuple_expression" if named_children(node).len() == 1 => {
+                self.argument(named_children(node)[0])
+            }
+            "try_expression" | "await_expression" => inner("expr"),
+            "ternary_expression" => match inner("if_true") {
+                Argument::Value(Value::Unknown) => inner("if_false"),
+                known => known,
+            },
+            // What is written there takes the type of the rest.
+            "additive_expression" | "multiplicative_expression" => match inner("lhs") {
+                Argument::Literal(_) => inner("rhs"),
+                known => known,
+            },
+            _ if is_call(node) => match taken_apart(node) {
+                Some((callee, _)) if is_implicit(callee) => implied(callee, true, self.source),
+                _ => Argument::Value(self.value_here(node)),
+            },
+            _ => Argument::Value(self.value_here(node)),
+        }
+    }
+
+    /// The names in `\Row.cart.total`.
+    fn path(&self, node: Node<'t>) -> Option<Vec<String>> {
+        if node.kind() == "key_path_expression" {
+            return Some(Vec::new());
+        }
+        let mut names = self.path(node.child_by_field_name("target")?)?;
+        let suffix = node.child_by_field_name("suffix")?;
+        let name = suffix.child_by_field_name("suffix")?;
+        names.push(text(name, self.source).trim_matches('`').to_string());
+        Some(names)
+    }
+
+    /// How many parameters a closure names.
+    fn named_by(&self, closure: Node<'t>) -> usize {
+        let list = closure.child_by_field_name("type");
+        match list.and_then(|t| child_of_kind(t, "lambda_function_type_parameters")) {
+            Some(list) => named_children(list).len(),
+            None => numbered(closure, self.source),
+        }
+    }
+
     /// What `call` calls, what it gives, and which of that `argument` is.
-    fn argument(
+    fn argument_of(
         &self,
         call: Node<'t>,
         argument: Node<'t>,
@@ -937,7 +1059,7 @@ impl<'t> Reader<'t> {
                     target.map_or(Value::Unknown, |t| self.value(t, at, MAX_VARIABLES))
                 }
                 "property_declaration" => stated(child_of_kind(around, "type_annotation"), at),
-                _ if is_call(around) => match self.argument(around, node, at, MAX_VARIABLES) {
+                _ if is_call(around) => match self.argument_of(around, node, at, MAX_VARIABLES) {
                     Some((to, given, argument)) => Value::Wanted {
                         to: Box::new(to),
                         given,
@@ -1009,6 +1131,31 @@ impl<'t> Reader<'t> {
             Value::Of(self.types(function + 1).written(stated))
         })
     }
+}
+
+/// `.sold`, or what is called in `.sold(row)`.
+fn implied(node: Node, is_called: bool, source: &str) -> Argument {
+    match node.child_by_field_name("target") {
+        Some(name) if name.kind() == "simple_identifier" => Argument::Case {
+            name: text(name, source).trim_matches('`').to_string(),
+            is_called,
+        },
+        _ => Argument::Value(Value::Unknown),
+    }
+}
+
+/// How many of `$0`, `$1` the code of a closure has, without the closures in it.
+fn numbered(node: Node, source: &str) -> usize {
+    let children = named_children(node).into_iter();
+    let inner = children.filter(|child| child.kind() != "lambda_literal");
+    let inner = inner.map(|child| numbered(child, source)).max();
+    let own = match node.kind() {
+        "simple_identifier" => text(node, source).strip_prefix('$'),
+        _ => None,
+    };
+    let own = own.and_then(|number| number.parse::<usize>().ok());
+    own.map_or(0, |number| number + 1)
+        .max(inner.unwrap_or_default())
 }
 
 fn is_function(node: Node) -> bool {

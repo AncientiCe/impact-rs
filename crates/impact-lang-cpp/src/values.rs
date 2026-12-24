@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use impact_core::receivers::{Fact, Says, Value, Written};
+use impact_core::receivers::{Argument, Fact, Says, Value, Written, CONVERSION};
 use impact_core::{EdgeKind, ParameterShape, RefDecl, RefTarget};
 use tree_sitter::Node;
 
@@ -256,6 +256,15 @@ impl<'t> Reader<'t> {
                 let short = name.rsplit("::").next().unwrap_or_default().to_string();
                 self.fact(around, &short, Says::Extends(own, bases));
             }
+            "declaration" | "field_declaration" | "function_definition"
+                if conversion(node).is_some() =>
+            {
+                let to = conversion(node).and_then(|c| c.child_by_field_name("type"));
+                if let Some(to) = to.filter(|_| !around.types.is_empty()) {
+                    let gives = Value::Of(self.types(depth).written(to));
+                    self.fact(around, CONVERSION, Says::Gives(Vec::new(), gives));
+                }
+            }
             "function_definition" => {
                 let is_nested = self.stack[..depth - 1]
                     .iter()
@@ -385,6 +394,73 @@ impl<'t> Reader<'t> {
         });
     }
 
+    /// What a call with these arguments gives.
+    pub(crate) fn handed(&self, arguments: Option<Node<'t>>) -> Vec<Argument> {
+        let arguments = arguments.map(named_children).into_iter().flatten();
+        arguments.map(|argument| self.argument(argument)).collect()
+    }
+
+    fn argument(&self, node: Node<'t>) -> Argument {
+        let of = |written: Written| Argument::Value(Value::Of(written));
+        let library = |name: &str| of(Written::Named(name.to_string(), Vec::new()));
+        let unknown = || Argument::Value(Value::Unknown);
+        let inner = |field: &str| match node.child_by_field_name(field) {
+            Some(inner) => self.argument(inner),
+            None => unknown(),
+        };
+        let written = text(node, self.source);
+        match node.kind() {
+            "number_literal" if written == "0" => Argument::Literal(written.to_string()),
+            "number_literal" => library(number_type(written)),
+            "char_literal" if written.starts_with('\'') => library("char"),
+            "string_literal" | "raw_string_literal" | "concatenated_string"
+                if written.starts_with(['"', 'R']) =>
+            {
+                let char = Written::Named("char".to_string(), Vec::new());
+                of(Written::Pointer(Box::new(char)))
+            }
+            "true" | "false" => library("bool"),
+            "null" => Argument::Literal("nullptr".to_string()),
+            "sizeof_expression" => library("size_t"),
+            "unary_expression" if written.starts_with('!') => library("bool"),
+            "unary_expression" => inner("argument"),
+            "binary_expression" => {
+                let operator = node.child_by_field_name("operator");
+                match operator.map_or("", |o| o.kind()) {
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => library("bool"),
+                    _ => unknown(),
+                }
+            }
+            "parenthesized_expression" => match node.named_child(0) {
+                Some(only) => self.argument(only),
+                None => unknown(),
+            },
+            "conditional_expression" => match inner("consequence") {
+                Argument::Literal(_) => inner("alternative"),
+                known => known,
+            },
+            // `Slice text(data);` can look like a function.
+            "parameter_declaration" => {
+                let named = node.child_by_field_name("type");
+                let is_name = node.child_by_field_name("declarator").is_none();
+                match named.filter(|n| is_name && n.kind() == "type_identifier") {
+                    Some(name) => {
+                        Argument::Value(self.named(name, self.stack.len(), MAX_VARIABLES))
+                    }
+                    None => unknown(),
+                }
+            }
+            _ => Argument::Value(self.value(node, self.stack.len(), MAX_VARIABLES)),
+        }
+    }
+
+    fn named(&self, name: Node<'t>, depth: usize, fuel: usize) -> Value {
+        let position = name.start_byte();
+        let name = text(name, self.source);
+        self.variable(name, position, depth, fuel)
+            .unwrap_or_else(|| Value::Name(name.to_string()))
+    }
+
     /// `node`, which is somewhere inside the first `depth` nodes that are being read.
     fn value(&self, node: Node<'t>, depth: usize, fuel: usize) -> Value {
         let library = |name: &str| Value::Of(Written::Named(format!("std::{name}"), Vec::new()));
@@ -397,11 +473,7 @@ impl<'t> Reader<'t> {
             of => wrap(Box::new(of)),
         };
         match node.kind() {
-            "identifier" | "field_identifier" => {
-                let name = text(node, self.source);
-                self.variable(name, node.start_byte(), depth, fuel)
-                    .unwrap_or_else(|| Value::Name(name.to_string()))
-            }
+            "identifier" | "field_identifier" => self.named(node, depth, fuel),
             "this" => Value::Own,
             "qualified_identifier" => match text(node, self.source).starts_with("std::") {
                 true => Value::Unknown,
@@ -515,6 +587,10 @@ impl<'t> Reader<'t> {
             }
             "move" | "forward" | "ref" | "cref" | "as_const" if name.starts_with("std::") => {
                 return first().map_or(Value::Unknown, |of| self.value(of, depth, fuel));
+            }
+            made @ ("string" | "to_string") if name.starts_with("std::") => {
+                let made = made.strip_prefix("to_").unwrap_or(made);
+                return Value::Of(Written::Named(format!("std::{made}"), Vec::new()));
             }
             _ => {}
         }
@@ -748,6 +824,26 @@ impl<'t> Reader<'t> {
             None => element,
         })
     }
+}
+
+/// The type of a number written like this.
+fn number_type(written: &str) -> &'static str {
+    let is_hex = written.starts_with("0x") || written.starts_with("0X");
+    let last = written.chars().next_back().unwrap_or_default();
+    let is_real = !is_hex && written.contains(['.', 'e', 'E']);
+    match last.to_ascii_lowercase() {
+        'f' if is_real => "float",
+        _ if is_real => "double",
+        'u' => "unsigned int",
+        'l' => "long",
+        _ => "int",
+    }
+}
+
+/// `operator bool() const` in a declaration.
+fn conversion(declaration: Node) -> Option<Node> {
+    let declarator = declaration.child_by_field_name("declarator")?;
+    (declarator.kind() == "operator_cast").then_some(declarator)
 }
 
 /// The name a `typedef` gives.

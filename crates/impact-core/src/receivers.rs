@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::graph::ParameterShape;
 use crate::visible::{fit, Given};
 
+mod suits;
+
+pub use suits::{Argument, Handed, CONVERSION};
+pub(crate) use suits::{Known, Suit};
+
 /// How many steps one expression is followed for before giving up on it.
 const MAX_STEPS: usize = 2000;
 
@@ -39,6 +44,8 @@ pub enum Written {
     Pointer(Box<Written>),
     /// `Priced & Labeled`.
     All(Vec<Written>),
+    /// Whatever type a call asks for that is one of these.
+    AnyOf(Box<Written>),
 }
 
 /// An expression, as far as its type can depend on it.
@@ -389,7 +396,14 @@ impl<'g> Receivers<'g> {
                 parameter,
                 count,
             } => {
-                let wanted = self.wanted(to, given, *argument, scope, depth);
+                let wanted = match self.wanted(to, given, *argument, scope, depth) {
+                    // Of several functions it can only be for one that hands on as many things.
+                    Type::OneOf(all) => {
+                        let takes = |t: &Type| matches!(t, Type::Function(takes, _) if takes.len() == *count);
+                        Type::one_of(all.into_iter().filter(takes))
+                    }
+                    wanted => wanted,
+                };
                 if let Type::Function(takes, _) = &wanted {
                     return match &takes[..] {
                         // A closure can name the parts of the one tuple it is given.
@@ -488,6 +502,13 @@ impl<'g> Receivers<'g> {
                 of => Type::Pointer(Box::new(of)),
             },
             Written::All(all) => Type::All(each(all)),
+            // The members of the library's own `Decodable` aren't all that a `Row` has.
+            Written::AnyOf(of) => match self.written(of, scope, depth) {
+                Type::Named {
+                    is_declared: false, ..
+                } => Type::Unknown,
+                known => known,
+            },
         }
     }
 
@@ -592,7 +613,11 @@ impl<'g> Receivers<'g> {
                 continue;
             };
             let inner = format!("{path}::{name}");
-            if let Some(found) = self.declared_at(&inner, "") {
+            let found = self.declared_at(&inner, "");
+            // What only adds to a type doesn't say that there is one here.
+            let is_whole =
+                |found: &Type| matches!(found, Type::Named { is_declared, .. } if *is_declared);
+            if let Some(found) = found.filter(is_whole) {
                 return Some(found);
             }
             for fact in self.facts.get(name).into_iter().flatten() {

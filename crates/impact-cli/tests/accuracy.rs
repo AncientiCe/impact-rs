@@ -1357,3 +1357,104 @@ fn cpp_calls_go_to_the_type_they_are_made_on() {
         exact(&["shop::OptionsNamed"])
     );
 }
+
+/// Checks for each overload in `owner` which functions use it for sure.
+fn check_overloads(project: &Project, owner: &str, expected: &[(&str, &[&str])]) {
+    for (overload, callers) in expected {
+        let found = sure(project, &format!("{owner}::{overload}"), "Exact");
+        assert_eq!(found, *callers, "{overload}");
+    }
+}
+
+#[test]
+fn swift_overloads_are_chosen_by_the_types_of_arguments() {
+    let project = Project::index("swift_argument_types");
+    let store = "Sources::Shop::Types::Store";
+    let expected: &[(&str, &[&str])] = &[
+        ("find[(_: Row)]", &["findRow", "serveTwo"]),
+        ("find[(_: String)]", &["findName"]),
+        ("find[(_: Int)]", &["findNumber"]),
+        ("seek[(_: Kind)]", &["seekKind", "seekPlain", "serveOne"]),
+        ("seek[(_: Mark)]", &["seekMark", "seekStart"]),
+        ("route[(_: Tag)]", &["routeOne"]),
+        ("route[(_: [Tag])]", &["routeAll"]),
+        ("pay[(_: Priced)]", &["payFruit"]),
+        ("pay[(_: Row)]", &["payRow"]),
+        ("feed[(_: Animal)]", &["feedAnimal"]),
+        ("feed[(_: Cat)]", &["feedCat"]),
+        ("mixed[(_: Row)]", &["mixedRow"]),
+        ("mixed[(_: T)]", &["mixedName"]),
+        ("run[(_: (Int) -> Void)]", &["runOne"]),
+        ("run[(_: (Int, Int, Int) -> Void)]", &["runThree"]),
+        ("run[(_: Handler)]", &["runHandler"]),
+        ("serve[(_: async -> Void)]", &["serveTwo"]),
+        ("serve[(_: async throws -> Void)]", &["serveOne"]),
+        ("isOpen", &["readOpen"]),
+        ("isOpen[(_:)]", &["askOpen"]),
+        ("make[(_: Animal.Type)]", &["makeCat"]),
+        ("make[(_: [String])]", &[]),
+        ("cut[(_: Range<Int>)]", &["cutHalfOpen"]),
+        ("cut[(_: ClosedRange<Int>)]", &["cutClosed"]),
+        ("put[(_: ArraySlice<Row>)]", &[]),
+        ("put[(_: [Row])]", &["putRows"]),
+        ("sort[(by: KeyPath<Item, Int>)]", &["sortNumber"]),
+        ("sort[(by: KeyPath<Item, String>)]", &["sortName"]),
+        ("fill[(_: [Row])]", &["fillRows"]),
+        ("fill[(_: [String])]", &["fillNames"]),
+    ];
+    check_overloads(&project, store, expected);
+    check_overloads(
+        &project,
+        "Sources::Shop::Types::Label",
+        &[
+            ("init[(_: Row)]", &["labelRow"]),
+            ("init[(_: String)]", &["labelText"]),
+        ],
+    );
+    // What a function makes of a type it is given isn't what that has to conform to.
+    let show = "Sources::Shop::Types::Item::show";
+    assert_eq!(
+        project.direct(show),
+        [("Use::readDecoded".to_string(), "Probable".to_string())]
+    );
+    // What isn't known could be any of them.
+    for taken in ["Row", "String", "Int"] {
+        let overload = format!("{store}::find[(_: {taken})]");
+        assert_eq!(sure(&project, &overload, "Probable"), ["findUnknown"]);
+    }
+}
+
+#[test]
+fn cpp_overloads_are_chosen_by_the_types_of_arguments() {
+    let project = Project::index("cpp_argument_types");
+    let shop = "src::types::shop";
+    let expected: &[(&str, &[&str])] = &[
+        ("Store::Find[(const Row&)]", &["FindHandle", "FindRow"]),
+        (
+            "Store::Find[(const Slice&)]",
+            &["FindResult", "FindString", "FindText"],
+        ),
+        ("Store::Seek[(int)]", &["SeekNumber"]),
+        ("Store::Seek[(const Key&)]", &["SeekKey"]),
+        ("Store::Write[(bool)]", &["WriteFlag"]),
+        ("Store::Write[(double)]", &["WriteNumber"]),
+        ("Store::Write[(const std.string&)]", &["WriteString"]),
+        ("Store::Feed[(const Base&)]", &["FeedDerived"]),
+        ("Store::Feed[(const Row&)]", &[]),
+        ("Store::Hold[(Row*)]", &["HoldRow"]),
+        ("Store::Hold[(Key*)]", &["HoldKey"]),
+        ("Store::Any[(const T&)]", &["AnyNumber"]),
+        ("Store::Any[(const Row&)]", &["AnyRow"]),
+        ("Store::Tie[(const std.vector<const void*>&)]", &["TieAll"]),
+        ("Store::Tie[(const std.string&)]", &[]),
+        ("Store::Fill[(const std.vector<Row>&)]", &["FillRows"]),
+        ("Store::Fill[(const std.vector<Key>&)]", &[]),
+        ("Slice::Slice[(const char*)]", &["SliceOfText"]),
+        ("Slice::Slice[(const std.string&)]", &["SliceOfString"]),
+    ];
+    check_overloads(&project, shop, expected);
+    for taken in ["Row", "Slice"] {
+        let overload = format!("{shop}::Store::Find[(const {taken}&)]");
+        assert_eq!(sure(&project, &overload, "Probable"), ["FindUnknown"]);
+    }
+}

@@ -14,13 +14,14 @@
 //! What a member is used on is followed to its type (see `receivers`).
 
 use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{RefDecl, RefTarget};
 use crate::graph::{Confidence, EdgeKind, Node, NodeId, NodeKind, ParameterShape, SymbolGraph};
-use crate::receivers::{self, Receivers, Type, Value};
+use crate::receivers::{self, Fact, Handed, Known, Receivers, Says, Suit, Type, Value, Written};
 
 /// How a file uses a name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +31,8 @@ pub struct Use {
     pub place: Place,
     /// What a call gives the function, in order. `None` when it isn't called.
     pub given: Option<Vec<Given>>,
+    /// The things it gives, if any of them says something about the function.
+    pub handed: Option<Box<Handed>>,
 }
 
 /// What stands in front of a name.
@@ -116,6 +119,27 @@ impl Named<'_> {
     }
 }
 
+/// A call of a function.
+struct Call<'c> {
+    given: &'c [Given],
+    handed: Option<&'c Handed>,
+    /// The module path of the file it is in.
+    module: &'c str,
+    /// What `handed` has, followed once it is needed.
+    known: OnceCell<Vec<Known>>,
+}
+
+impl<'c> Call<'c> {
+    fn of(used: &'c Use) -> Option<Self> {
+        Some(Self {
+            given: used.given.as_deref()?,
+            handed: used.handed.as_deref(),
+            module: &used.module,
+            known: OnceCell::new(),
+        })
+    }
+}
+
 /// How well a function takes what a call gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Fit {
@@ -124,6 +148,10 @@ pub(crate) enum Fit {
     Maybe,
     Yes,
 }
+
+/// A function that can take what a call gives it, and which of its parameters each of those is
+/// for.
+type Fitting<'a, 'g> = (&'a Named<'g>, Fit, Vec<usize>);
 
 /// The names one language declares.
 #[derive(Default)]
@@ -138,6 +166,8 @@ struct Names<'g> {
     /// The parameters of functions of a name, in declarations with default values.
     declared: HashMap<&'g str, Vec<&'g [Given]>>,
     receivers: Receivers<'g>,
+    /// What is said about each function, by its path.
+    functions: HashMap<&'g str, &'g Fact>,
 }
 
 pub struct Visible<'g> {
@@ -205,6 +235,9 @@ impl<'g> Visible<'g> {
             {
                 let names = found.entry(language).or_default();
                 names.receivers.add_fact(&r.to_name, fact);
+                if matches!(fact.says, Says::Gives(..)) {
+                    names.functions.insert(&r.from_qualified_path, fact);
+                }
             }
             let (RefTarget::Visible(used), Some((language, name))) =
                 (&r.to_target, paths.get(r.from_qualified_path.as_str()))
@@ -237,16 +270,18 @@ impl<'g> Names<'g> {
                 }
             }
         };
-        self.find(name, kind, used, &mut add);
+        let call = Call::of(used);
+        let call = call.as_ref();
+        self.find(name, kind, used, call, &mut add);
         // Calling a type calls its constructor.
-        if kind == EdgeKind::Calls && used.given.is_some() {
+        if kind == EdgeKind::Calls && call.is_some() {
             let made: Vec<&Named> = found
                 .iter()
                 .map(|(named, _)| *named)
                 .filter(|named| named.is_type())
                 .collect();
             for named in made {
-                let constructors = self.constructors(named.path, used.given.as_deref());
+                let constructors = self.constructors(named.path, call);
                 let confidence = sure_if_one(&constructors);
                 for constructor in constructors {
                     if found.iter().all(|(n, _)| n.node.id != constructor.node.id) {
@@ -268,14 +303,14 @@ impl<'g> Names<'g> {
     }
 
     /// The constructors of the type at `path` that take `given`.
-    fn constructors(&self, path: &str, given: Option<&[Given]>) -> Vec<&Named<'g>> {
+    fn constructors(&self, path: &str, call: Option<&Call>) -> Vec<&Named<'g>> {
         let own = last_segment(path);
         let named = |name| self.by_name.get(name).into_iter().flatten();
         let all: Vec<&Named> = named("init")
             .chain(named(own))
             .filter(|n| !n.is_type())
             .collect();
-        self.member(&all, own, given, &mut HashSet::new())
+        self.member(&all, own, call, &mut HashSet::new())
     }
 
     fn find<'a>(
@@ -283,6 +318,7 @@ impl<'g> Names<'g> {
         name: &str,
         kind: EdgeKind,
         used: &Use,
+        call: Option<&Call>,
         add: &mut dyn FnMut(Vec<&'a Named<'g>>, Confidence),
     ) {
         let wanted = |named: &Named| match kind {
@@ -298,16 +334,15 @@ impl<'g> Names<'g> {
             .flatten()
             .filter(|n| wanted(n) && in_reach(n))
             .collect();
-        let given = used.given.as_deref();
         match &used.place {
             Place::Bare(types) | Place::Own(types) => {
                 for owner in types {
-                    if given.is_none() && self.holds(owner, name) {
+                    if call.is_none() && self.holds(owner, name) {
                         add(beside_held(&all, owner), Confidence::Probable);
                         return;
                     }
-                    let own = self.member(&all, owner, given, &mut HashSet::new());
-                    let instead = self.overriding(&all, owner, given);
+                    let own = self.member(&all, owner, call, &mut HashSet::new());
+                    let instead = self.overriding(&all, owner, call);
                     if !own.is_empty() || !instead.is_empty() {
                         let confidence = sure_if_one(&own);
                         add(own, confidence);
@@ -317,7 +352,7 @@ impl<'g> Names<'g> {
                 }
                 if matches!(used.place, Place::Bare(_)) {
                     let free = all.iter().filter(|n| !self.is_member(n)).copied().collect();
-                    let free = without_partial(self.fitting(free, given));
+                    let free = without_partial(self.fitting(free, call));
                     let free = nearest(free, &used.module);
                     let confidence = by_name_alone(&free);
                     add(free, confidence);
@@ -325,14 +360,14 @@ impl<'g> Names<'g> {
             }
             Place::Named(owner) => {
                 let is_type = self.is_type(last_segment(owner));
-                if given.is_none() && self.holds(owner, name) {
+                if call.is_none() && self.holds(owner, name) {
                     return;
                 }
                 let own = match is_type {
-                    true => self.member(&all, owner, given, &mut HashSet::new()),
+                    true => self.member(&all, owner, call, &mut HashSet::new()),
                     false => {
                         let inside = |n: &&Named| ends_with(n.path, owner, name);
-                        self.fitting(all.iter().copied().filter(inside).collect(), given)
+                        self.fitting(all.iter().copied().filter(inside).collect(), call)
                     }
                 };
                 if !own.is_empty() {
@@ -343,7 +378,7 @@ impl<'g> Names<'g> {
                     add(own, confidence);
                 } else if !is_type && kind == EdgeKind::Calls && !constructs(owner, name) {
                     // Another name for a type, or a namespace a macro opens.
-                    let any = self.fitting(all, given);
+                    let any = self.fitting(all, call);
                     add(any, Confidence::Heuristic);
                 }
             }
@@ -353,12 +388,12 @@ impl<'g> Names<'g> {
                 is_builtin,
             } => {
                 let of = self.receivers.follow(of, &used.module, types);
-                if !self.on(&of, name, &all, given, add) {
-                    self.on_anything(name, all, given, *is_builtin, add);
+                if !self.on(&of, name, &all, call, add) {
+                    self.on_anything(name, all, call, *is_builtin, add);
                 }
             }
-            Place::Unknown => self.on_anything(name, all, given, false, add),
-            Place::Builtin => self.on_anything(name, all, given, true, add),
+            Place::Unknown => self.on_anything(name, all, call, false, add),
+            Place::Builtin => self.on_anything(name, all, call, true, add),
         }
     }
 
@@ -368,14 +403,14 @@ impl<'g> Names<'g> {
         of: &Type,
         name: &str,
         all: &[&'a Named<'g>],
-        given: Option<&[Given]>,
+        call: Option<&Call>,
         add: &mut dyn FnMut(Vec<&'a Named<'g>>, Confidence),
     ) -> bool {
         let (path, is_declared) = match of {
             Type::Unknown => return false,
-            Type::Itself(of) | Type::Pointer(of) => return self.on(of, name, all, given, add),
+            Type::Itself(of) | Type::Pointer(of) => return self.on(of, name, all, call, add),
             Type::All(of) => {
-                let known = of.iter().map(|of| self.on(of, name, all, given, add));
+                let known = of.iter().map(|of| self.on(of, name, all, call, add));
                 return known.fold(false, |any, known| any | known);
             }
             Type::OneOf(of) => {
@@ -383,7 +418,7 @@ impl<'g> Names<'g> {
                 let mut found = Vec::new();
                 for of in of {
                     let mut own = Vec::new();
-                    is_known |= self.on(of, name, all, given, &mut |named, confidence| {
+                    is_known |= self.on(of, name, all, call, &mut |named, confidence| {
                         if !named.is_empty() {
                             own.push((named, confidence));
                         }
@@ -408,12 +443,12 @@ impl<'g> Names<'g> {
             } => (path, *is_declared),
         };
         let near: Vec<&Named> = all.iter().copied().filter(|n| n.can_be_in(path)).collect();
-        if given.is_none() && self.holds(path, name) {
+        if call.is_none() && self.holds(path, name) {
             add(beside_held(&near, path), Confidence::Probable);
             return true;
         }
-        let own = self.member(&near, path, given, &mut HashSet::new());
-        let instead = self.overriding(&near, path, given);
+        let own = self.member(&near, path, call, &mut HashSet::new());
+        let instead = self.overriding(&near, path, call);
         if !own.is_empty() || !instead.is_empty() {
             // The library's own type can have such a member that isn't what the project adds.
             let is_its_own = |n: &&Named| n.owner() == Some(last_segment(path));
@@ -436,7 +471,7 @@ impl<'g> Names<'g> {
                 types.peek().is_some() && types.all(Named::is_partial)
             })
         };
-        let added = self.fitting(all.iter().copied().filter(is_added).collect(), given);
+        let added = self.fitting(all.iter().copied().filter(is_added).collect(), call);
         let is_known = !is_declared || self.receivers.extends_outside(path);
         let is_found = !added.is_empty();
         let confidence = by_name_alone(&added).weaker(Confidence::Probable);
@@ -449,24 +484,24 @@ impl<'g> Names<'g> {
         &self,
         name: &str,
         all: Vec<&'a Named<'g>>,
-        given: Option<&[Given]>,
+        call: Option<&Call>,
         is_builtin: bool,
         add: &mut dyn FnMut(Vec<&'a Named<'g>>, Confidence),
     ) {
         // Reading `cart.total` hardly ever hands on a function.
-        let is_likely = |n: &&Named| given.is_some() || n.node.kind == NodeKind::Field;
+        let is_likely = |n: &&Named| call.is_some() || n.node.kind == NodeKind::Field;
         let members = all
             .into_iter()
             .filter(|n| self.is_member(n) && is_likely(n))
             .collect();
-        let members = self.fitting(members, given);
+        let members = self.fitting(members, call);
         // Nearly every type has an `init()` or `init(_:)`.
         let is_labelled = |given: &Given| matches!(given, Given::Argument(label) if label != "_");
-        let is_telling = given.is_some_and(|given| given.iter().any(is_labelled));
+        let is_telling = call.is_some_and(|call| call.given.iter().any(is_labelled));
         if name == "init" && !is_telling {
             return;
         }
-        let is_held = given.is_none() && self.held.contains_key(name);
+        let is_held = call.is_none() && self.held.contains_key(name);
         let confidence = match is_builtin || is_held {
             true => Confidence::Heuristic,
             false => by_name_alone(&members).weaker(Confidence::Probable),
@@ -475,20 +510,22 @@ impl<'g> Names<'g> {
     }
 
     /// Those that take what a call gives, the ones known to before the ones that may.
-    fn fitting<'a>(
-        &self,
-        found: Vec<&'a Named<'g>>,
-        given: Option<&[Given]>,
-    ) -> Vec<&'a Named<'g>> {
-        let Some(given) = given else {
-            return found;
+    fn fitting<'a>(&self, found: Vec<&'a Named<'g>>, call: Option<&Call>) -> Vec<&'a Named<'g>> {
+        let Some(call) = call else {
+            // What is read is the property, if a function has the same name.
+            let is_property = |n: &&Named| n.node.kind == NodeKind::Field;
+            let properties: Vec<&Named> = found.iter().copied().filter(is_property).collect();
+            let is_hidden = |n: &&Named| {
+                !is_property(n) && properties.iter().any(|p| p.inside().eq(n.inside()))
+            };
+            return found.into_iter().filter(|n| !is_hidden(n)).collect();
         };
-        let fits: Vec<(&Named, Fit)> = found
+        let fits: Vec<(&Named, Fit, Vec<usize>)> = found
             .into_iter()
             .filter_map(|named| {
                 let takes = named.node.method.as_ref().and_then(|m| m.takes.as_deref());
                 let Some(takes) = takes else {
-                    return Some((named, Fit::Yes));
+                    return Some((named, Fit::Yes, Vec::new()));
                 };
                 let can_skip: Vec<bool> = takes
                     .iter()
@@ -498,13 +535,71 @@ impl<'g> Names<'g> {
                         p.is_variadic || p.is_optional.unwrap_or_else(elsewhere)
                     })
                     .collect();
-                Some((named, fit(takes, &can_skip, given)?.0))
+                let (fit, places) = fit(takes, &can_skip, call.given)?;
+                Some((named, fit, places))
             })
             .collect();
-        let best = fits.iter().map(|(_, fit)| *fit).max();
-        fits.into_iter()
-            .filter(|(_, fit)| Some(*fit) == best)
-            .map(|(named, _)| named)
+        let fits = match call.handed {
+            Some(handed) if fits.len() > 1 => self.suiting(fits, call, handed),
+            _ => fits,
+        };
+        let best = fits.iter().map(|(_, fit, _)| *fit).max();
+        let fits = fits.into_iter().filter(|(_, fit, _)| Some(*fit) == best);
+        fits.map(|(named, ..)| named).collect()
+    }
+
+    /// Those whose parameters can be what a call hands them, without the overloads that
+    /// another one suits better. All of them if none can: then something was misunderstood.
+    fn suiting<'a>(
+        &self,
+        fits: Vec<Fitting<'a, 'g>>,
+        call: &Call,
+        handed: &Handed,
+    ) -> Vec<Fitting<'a, 'g>> {
+        let known = call.known.get_or_init(|| {
+            let all = handed.arguments.iter();
+            all.map(|a| self.receivers.known(a, call.module, &handed.types))
+                .collect()
+        });
+        let rated: Vec<Vec<Rated>> = fits
+            .iter()
+            .map(|(named, _, places)| {
+                let fact = self.functions.get(named.node.qualified_path.as_str());
+                let suits = known.iter().enumerate().map(|(at, given)| {
+                    let parameter = fact.and_then(|fact| match &fact.says {
+                        Says::Gives(takes, _) => Some((fact, takes.get(*places.get(at)?)?)),
+                        _ => None,
+                    });
+                    match parameter {
+                        Some((fact, taken)) => Rated {
+                            suit: self
+                                .receivers
+                                .suit(given, fact, taken, handed.is_converting),
+                            taken: Some(&taken.1),
+                        },
+                        None => Rated {
+                            suit: Suit::Unknown,
+                            taken: None,
+                        },
+                    }
+                });
+                suits.collect()
+            })
+            .collect();
+        let can = |rated: &Vec<Rated>| rated.iter().all(|r| r.suit != Suit::No);
+        if !rated.iter().any(can) {
+            return fits;
+        }
+        let is_beaten = |at: usize| {
+            let others = fits.iter().zip(&rated).filter(|(_, suits)| can(suits));
+            let mut better = others.filter(|(_, suits)| is_better(suits, &rated[at]));
+            better.any(|((other, ..), _)| other.inside().eq(fits[at].0.inside()))
+        };
+        let is_left: Vec<bool> = (0..fits.len())
+            .map(|at| can(&rated[at]) && !is_beaten(at))
+            .collect();
+        let left = fits.into_iter().zip(is_left);
+        left.filter_map(|(fit, is_left)| is_left.then_some(fit))
             .collect()
     }
 
@@ -553,7 +648,7 @@ impl<'g> Names<'g> {
         &self,
         all: &[&'a Named<'g>],
         owner: &str,
-        given: Option<&[Given]>,
+        call: Option<&Call>,
         seen: &mut HashSet<String>,
     ) -> Vec<&'a Named<'g>> {
         let short = last_segment(owner);
@@ -574,14 +669,14 @@ impl<'g> Names<'g> {
             true => own,
             false => exactly,
         };
-        let own = self.fitting(own, given);
+        let own = self.fitting(own, call);
         if !own.is_empty() {
             return own;
         }
         // A constructor of the type it extends has that type's name in C++.
         let mut found: Vec<&Named> = Vec::new();
         for base in self.bases.get(short).into_iter().flatten() {
-            for named in self.member(all, base, given, seen) {
+            for named in self.member(all, base, call, seen) {
                 if found.iter().all(|n| n.node.id != named.node.id) {
                     found.push(named);
                 }
@@ -595,7 +690,7 @@ impl<'g> Names<'g> {
         &self,
         all: &[&'a Named<'g>],
         owner: &str,
-        given: Option<&[Given]>,
+        call: Option<&Call>,
     ) -> Vec<&'a Named<'g>> {
         let short = last_segment(owner);
         if all.iter().any(|n| constructs(short, last_segment(n.path))) {
@@ -612,8 +707,31 @@ impl<'g> Names<'g> {
         }
         seen.remove(short);
         let below = |n: &&Named| n.owner().is_some_and(|owner| seen.contains(owner));
-        self.fitting(all.iter().copied().filter(below).collect(), given)
+        self.fitting(all.iter().copied().filter(below).collect(), call)
     }
+}
+
+/// How an argument suits the parameter it is for, which is written like this.
+struct Rated<'g> {
+    suit: Suit,
+    taken: Option<&'g Written>,
+}
+
+/// Whether one of two overloads suits every argument at least as well as the other, and one
+/// better.
+fn is_better(one: &[Rated], other: &[Rated]) -> bool {
+    let mut is_better = false;
+    for (one, other) in one.iter().zip(other) {
+        let is_known = one.suit != Suit::Unknown && other.suit != Suit::Unknown;
+        match one.suit.cmp(&other.suit) {
+            // Nothing is better than what fits exactly.
+            Ordering::Greater if is_known || one.suit == Suit::Exactly => is_better = true,
+            Ordering::Equal if is_known => {}
+            _ if one.taken.is_some() && one.taken == other.taken => {}
+            _ => return false,
+        }
+    }
+    is_better
 }
 
 /// Whether `path` is `name` right inside `owner`.

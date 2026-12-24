@@ -9,10 +9,15 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 - Swift and C++: a call or property read goes to the type its receiver has, followed through
   variables, function results, properties, closures, generics, casts, smart pointers,
   iterators, aliases and inheritance in any file of the project. `cart.add(row)` used to go to
-  every `add` that takes such arguments. On 200 functions each of six projects, both versions
-  find 99% of the real callers, right `exact` callers went from 1,300 to 2,714, and callers
-  listed as `heuristic` from 8,164 to 3,407. Indexing takes longer: about 3 seconds instead
-  of 2 for the 196 files of SwiftFormat.
+  every `add` that takes such arguments.
+- Swift and C++: a call goes to the overloads whose parameters can be what it gives. The types
+  of arguments are compared, with subtypes, literals, enum cases, key paths and how many
+  parameters a closure has in Swift, and with constructors, `operator` conversions and numbers
+  in C++. A call used to go to every overload with as many parameters and the same labels.
+- On 200 functions each of six Swift and C++ projects, 0.14.0 and this version both find 99%
+  of the real callers. Right `exact` callers went from 1,216 to 3,374, and wrong callers
+  listed as `probable` or `heuristic` from 7,805 to 3,549. Indexing takes longer: 3.8 seconds
+  instead of 2.2 for the 196 files of SwiftFormat.
 - Swift: `.init()` or `.init(x)` is no longer listed as a possible call of every type's
   initializer when the type can't be worked out.
 
@@ -20,6 +25,7 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 - Swift: a computed property is found when an enum case, or a type of the same name in
   another package, has a stored member called the same.
+- Swift: reading a property no longer counts as a use of a function with the same name.
 
 ## [0.14.0] - 2026-12-24
 

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use impact_core::receivers::Value;
+use impact_core::receivers::{Argument, Handed, Value};
 use impact_core::visible::{Given, Place, Use};
 use impact_core::{EdgeKind, FileAst, NodeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
@@ -113,6 +113,29 @@ impl<'t> Reader<'t> {
         place: Place,
         given: Option<Vec<Given>>,
     ) {
+        self.refer_with(around, kind, name, place, given, Vec::new());
+    }
+
+    /// A call with these arguments.
+    fn refer_with(
+        &mut self,
+        around: &Around<'t>,
+        kind: EdgeKind,
+        name: &str,
+        place: Place,
+        given: Option<Vec<Given>>,
+        arguments: Vec<Argument>,
+    ) {
+        let is_telling = arguments
+            .iter()
+            .any(|argument| *argument != Argument::Value(Value::Unknown));
+        let handed = is_telling.then(|| {
+            Box::new(Handed {
+                arguments,
+                types: around.types.clone(),
+                is_converting: true,
+            })
+        });
         self.found.push(RefDecl {
             from_qualified_path: around.symbol.to_string(),
             to_name: name.to_string(),
@@ -121,6 +144,7 @@ impl<'t> Reader<'t> {
                 module: self.module.clone(),
                 place,
                 given,
+                handed,
             }),
         });
     }
@@ -301,6 +325,7 @@ impl<'t> Reader<'t> {
     fn call(&mut self, node: Node<'t>, around: &Around<'t>) {
         let arguments = node.child_by_field_name("arguments");
         let given = Some(given(arguments));
+        let handed = self.handed(arguments);
         if let Some(callee) = node.child_by_field_name("function") {
             let named = match callee.kind() {
                 "template_function" => callee.child_by_field_name("name").unwrap_or(callee),
@@ -311,15 +336,15 @@ impl<'t> Reader<'t> {
                     let name = text(named, self.source);
                     if !around.locals.contains(name) {
                         let place = Place::Bare(around.types.clone());
-                        self.refer(around, EdgeKind::Calls, name, place, given);
+                        self.refer_with(around, EdgeKind::Calls, name, place, given, handed);
                     }
                 }
                 "qualified_identifier" => {
                     if let Some((place, name)) = self.qualified(named) {
-                        self.refer(around, EdgeKind::Calls, &name, place, given);
+                        self.refer_with(around, EdgeKind::Calls, &name, place, given, handed);
                     }
                 }
-                "field_expression" => self.member(named, given, around),
+                "field_expression" => self.member(named, given, handed, around),
                 _ => self.read(named, around),
             }
         }
@@ -329,7 +354,13 @@ impl<'t> Reader<'t> {
     }
 
     /// `block->Read(1)`.
-    fn member(&mut self, callee: Node<'t>, given: Option<Vec<Given>>, around: &Around<'t>) {
+    fn member(
+        &mut self,
+        callee: Node<'t>,
+        given: Option<Vec<Given>>,
+        handed: Vec<Argument>,
+        around: &Around<'t>,
+    ) {
         let field = callee.child_by_field_name("field");
         let of = callee.child_by_field_name("argument");
         let (Some(field), Some(of)) = (field, of) else {
@@ -354,7 +385,7 @@ impl<'t> Reader<'t> {
                     }
                 }
             };
-            self.refer(around, EdgeKind::Calls, name, place, given);
+            self.refer_with(around, EdgeKind::Calls, name, place, given, handed);
         }
         self.read(of, around);
     }
@@ -382,7 +413,8 @@ impl<'t> Reader<'t> {
         }
         if let Some((place, name)) = self.qualified(of) {
             let given = Some(given(arguments));
-            self.refer(around, EdgeKind::Calls, &name, place, given);
+            let handed = self.handed(arguments);
+            self.refer_with(around, EdgeKind::Calls, &name, place, given, handed);
         }
     }
 
@@ -394,7 +426,8 @@ impl<'t> Reader<'t> {
             if let Some(name) = segments(text(*named, self.source)).last() {
                 let place = Place::Named(name.clone());
                 let given = Some(given(Some(*arguments)));
-                self.refer(around, EdgeKind::Calls, name, place, given);
+                let handed = self.handed(Some(*arguments));
+                self.refer_with(around, EdgeKind::Calls, name, place, given, handed);
             }
             self.read(*arguments, around);
         }
