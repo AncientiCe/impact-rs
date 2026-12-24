@@ -2,27 +2,36 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use impact_core::{
-    Bindings, ContractRef, DetectorConfig, FileAst, LanguageAdapter, PackageDecl, RefDecl,
-    SymbolDecl,
+    Bindings, ContractRef, DetectorConfig, FileAst, LanguageAdapter, NodeKind, PackageDecl,
+    RefDecl, SymbolDecl,
 };
 use tree_sitter::Node;
 
 use crate::contracts::{collect_contracts, collect_free_fns, ContractScope};
+use crate::facts::facts;
 use crate::imports::{build_scope, module_reexports};
 use crate::manifest::parse_cargo_manifest;
 use crate::methods::Methods;
+use crate::names::Names;
+use crate::opened::{open_calls, open_items};
 use crate::references::{
     collect_bindings, collect_field_types, collect_impl_methods, collect_refs, scan_macro_calls,
     FileContext,
 };
 use crate::symbols::{push_method, walk};
+use crate::values::Values;
 
 mod contracts;
+mod facts;
 mod imports;
 mod manifest;
 mod methods;
+mod names;
+mod opened;
 mod references;
 mod symbols;
+mod types;
+mod values;
 
 pub struct RustAdapter {
     config: DetectorConfig,
@@ -33,8 +42,10 @@ impl RustAdapter {
         Self { config }
     }
 
-    fn language() -> tree_sitter::Language {
-        tree_sitter_rust::LANGUAGE.into()
+    fn parser() -> anyhow::Result<tree_sitter::Parser> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
+        Ok(parser)
     }
 }
 
@@ -62,14 +73,15 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn parse_file(&self, path: &Path, source: &str) -> anyhow::Result<FileAst> {
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&Self::language())?;
+        let mut parser = Self::parser()?;
         let tree = parser
             .parse(source, None)
             .ok_or_else(|| anyhow::anyhow!("tree-sitter failed to parse {}", path.display()))?;
+        let opened = open_items(&mut parser, source, &tree);
+        let (source, tree) = opened.unwrap_or_else(|| (source.to_string(), tree));
         Ok(FileAst {
             path: path.to_string_lossy().replace('\\', "/"),
-            source: source.to_string(),
+            source,
             tree,
         })
     }
@@ -96,14 +108,18 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn extract_references(&self, ast: &FileAst) -> Vec<RefDecl> {
+        let Ok(mut parser) = Self::parser() else {
+            return Vec::new();
+        };
+        let opened = open_calls(&mut parser, &ast.source, &ast.tree);
         let prefix = module_prefix(&ast.path);
         let crate_root = crate_root(&ast.path);
-        let source = ast.source.as_bytes();
-        let scope = build_scope(ast.tree.root_node(), source, &prefix, &crate_root);
-        let field_types = collect_field_types(ast.tree.root_node(), source);
+        let source = opened.source.as_bytes();
+        let root = opened.tree.root_node();
+        let scope = build_scope(root, source, &prefix, &crate_root);
+        let field_types = collect_field_types(root, source);
         let mut bindings = Bindings::default();
         let mut value_types = Bindings::default();
-        let root = ast.tree.root_node();
         collect_bindings(
             root,
             source,
@@ -114,6 +130,7 @@ impl LanguageAdapter for RustAdapter {
         let methods = Methods::collect(root, source, &prefix);
         let mut impl_methods = HashMap::new();
         collect_impl_methods(root, source, &prefix, &methods, &mut impl_methods);
+        let names = Names::new(root, source, &prefix, &crate_root);
         let mut out = module_reexports(root, source, &prefix, &crate_root);
         let ctx = FileContext {
             scope,
@@ -123,7 +140,14 @@ impl LanguageAdapter for RustAdapter {
             value_types,
             methods,
             impl_methods,
+            values: Values::new(&names, &opened),
         };
+        let symbols = self.extract_symbols(ast);
+        let is_code = |s: &&SymbolDecl| !matches!(s.kind, NodeKind::Contract(_) | NodeKind::Value);
+        if let Some(symbol) = symbols.iter().find(is_code) {
+            let from = &symbol.qualified_path;
+            out.extend(facts(&ctx.values.types, root, &prefix, &ctx.methods, from));
+        }
         collect_refs(root, source, &prefix, None, &ctx, &mut out);
         for method in &ctx.methods.all {
             if let Some(body) = method.body {

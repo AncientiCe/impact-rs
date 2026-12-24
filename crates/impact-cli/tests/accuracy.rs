@@ -144,14 +144,14 @@ fn rust_parameter_types_decide_a_method_call() {
     );
 }
 
-/// `matches` is a method of `str`, so a call to it on a value of unknown type is weak
-/// evidence even when the project has only one function of that name.
+/// `matches` is a method of `str`, so a call to it on a `&str` isn't one of the project's only
+/// function of that name.
 #[test]
-fn rust_standard_library_method_name_is_only_a_heuristic_match() {
+fn rust_standard_library_method_is_not_the_projects_of_that_name() {
     let project = Project::index("rust_same_named_crate");
     assert_eq!(
         project.direct("webby-core::src::body::Body::matches"),
-        vec![("body::count".to_string(), "Heuristic".to_string())]
+        vec![]
     );
 }
 
@@ -474,7 +474,7 @@ fn rust_dependency_is_not_a_module_of_the_same_name() {
     let project = Project::index("rust_same_named_crate");
     let found = project.direct("webby::src::cookie::CookieJar::new");
     assert_eq!(has(&found, "cookie::wrapped").as_deref(), Some("Exact"));
-    assert_eq!(has(&found, "cookie::parse").as_deref(), Some("Heuristic"));
+    assert_eq!(has(&found, "cookie::parse"), None);
 }
 
 /// A local built through a path (`cookie::CookieJar::new()`) is of the type at that path.
@@ -482,7 +482,7 @@ fn rust_dependency_is_not_a_module_of_the_same_name() {
 fn rust_local_keeps_the_path_of_the_type_it_was_built_from() {
     let project = Project::index("rust_same_named_crate");
     let found = project.direct("webby::src::cookie::CookieJar::named");
-    assert_eq!(has(&found, "cookie::parse").as_deref(), Some("Heuristic"));
+    assert_eq!(has(&found, "cookie::parse"), None);
 }
 
 /// Only Rust's functions end in brackets that aren't part of their name. A test titled

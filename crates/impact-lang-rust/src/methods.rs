@@ -329,10 +329,16 @@ pub(crate) fn argument_type(value: Node, source: &[u8], locals: &Bindings) -> Op
         }
         "call_expression" => {
             let function = value.child_by_field_name("function")?;
+            let arguments = value.child_by_field_name("arguments")?;
+            let is_apart = function.end_byte() < arguments.start_byte();
             let name = match function.kind() {
                 "field_expression" => {
                     let method = field_text(function, "field", source)?;
                     return (method == "to_string").then(|| "String".to_string());
+                }
+                // `format!(..)`, once opened (see `opened`).
+                "identifier" if is_apart && function.utf8_text(source) == Ok("format") => {
+                    return Some("String".to_string());
                 }
                 // `Cents(5)`
                 "identifier" => function.utf8_text(source).ok()?,

@@ -58,27 +58,14 @@ fn direct(report: &Value) -> Vec<(String, String)> {
 
 /// `words::count_words` calls `Vec::len` from the standard library. `Basket::len` is the
 /// only `len` declared in this fixture, and that used to be enough to report the call as
-/// an `Exact` dependency — a confident, completely wrong answer that `--min-confidence
-/// exact` did nothing to hide. A method call on a receiver whose type the adapter can't
-/// determine is now `probable` at best: still reported (a missed caller is worse than a
-/// noisy one), but no longer dressed up as certain.
+/// an `Exact` dependency. What the call is on is a slice, so it isn't one at all.
 #[test]
-fn method_call_on_an_untyped_receiver_is_never_exact() {
+fn method_of_the_standard_library_is_not_the_projects_of_that_name() {
     let cache_dir = tempfile::tempdir().unwrap();
     index(cache_dir.path());
 
     let report = query(cache_dir.path(), "src/basket.rs", None);
-    assert_eq!(
-        direct(&report),
-        vec![("words::count_words".to_string(), "Heuristic".to_string())]
-    );
-
-    let filtered = query(cache_dir.path(), "src/basket.rs", Some("exact"));
-    assert!(
-        filtered["direct"].as_array().unwrap().is_empty(),
-        "min-confidence exact must not surface a std-library call, got: {:?}",
-        filtered["direct"]
-    );
+    assert_eq!(direct(&report), vec![]);
 }
 
 /// The other half of the same change: a call the adapter *can* tie to a `use` stays

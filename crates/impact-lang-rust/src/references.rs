@@ -3,10 +3,14 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use impact_core::followed::Follow;
+use impact_core::receivers::Value;
 use impact_core::{Bindings, EdgeKind, FileScope, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::methods::{argument_type, concrete_type, impl_type_name, Methods};
+use crate::types::named_children;
+use crate::values::Values;
 use crate::{field_text, join_path};
 
 /// The rightmost identifier-like leaf in an expression: `validate` for `validate()`,
@@ -51,6 +55,8 @@ pub(crate) struct FileContext<'t> {
     /// Each method declared in an `impl` block here, by qualified path, mapped to the
     /// impl's type — what `self` is inside that method.
     pub(crate) impl_methods: HashMap<String, String>,
+    /// What the expressions of this file are made of.
+    pub(crate) values: Values<'t>,
 }
 
 /// Records every `impl` method in the file under the same qualified path `collect_refs`
@@ -420,21 +426,30 @@ pub(crate) fn field_type_target(segments: &[String], ctx: &FileContext) -> RefTa
 /// parameter, a `let` (see `receiver_type`). Anything else, a chained call say, is
 /// `Opaque`, because the receiver's type needs the type inference this adapter deliberately
 /// doesn't do.
-pub(crate) fn callee_ref(
-    func: Node,
+pub(crate) fn callee_ref<'t>(
+    func: Node<'t>,
     from: &str,
     source: &[u8],
-    ctx: &FileContext,
+    ctx: &FileContext<'t>,
 ) -> Option<(String, RefTarget)> {
     match func.kind() {
         // `foo::<T>()` — the turbofish wraps the real callee one level down.
         "generic_function" => callee_ref(func.child_by_field_name("function")?, from, source, ctx),
         "scoped_identifier" => {
             let name = field_text(func, "name", source)?;
-            match func.child_by_field_name("path") {
-                Some(qualifier) => Some(type_qualified_ref(qualifier, name, from, source, ctx)),
-                None => Some((name.to_string(), RefTarget::Opaque)),
+            let Some(qualifier) = func.child_by_field_name("path") else {
+                return Some((name.to_string(), RefTarget::Opaque));
+            };
+            let known = type_qualified_ref(qualifier, name, from, source, ctx);
+            // Which of several `From` is meant, its argument says, and a variant isn't a
+            // function.
+            if matches!(name, "from" | "try_from") || starts_uppercase(name) {
+                return Some(known);
             }
+            Some(match ctx.values.value(func) {
+                Value::Member(of, _) => followed(*of, func, name, known, ctx),
+                _ => known,
+            })
         }
         "field_expression" => {
             let name = field_text(func, "field", source)?;
@@ -443,6 +458,10 @@ pub(crate) fn callee_ref(
         }
         "identifier" => {
             let name = func.utf8_text(source).ok()?;
+            // A closure, which isn't what the project has under that name.
+            if ctx.values.is_local(func) {
+                return None;
+            }
             Some(bare_ref(name, ctx))
         }
         _ => {
@@ -462,20 +481,108 @@ pub(crate) fn bare_ref(name: &str, ctx: &FileContext) -> (String, RefTarget) {
     }
 }
 
-/// `receiver.name()`: the method of the receiver's type, when this file says what that is.
-pub(crate) fn method_ref(
-    receiver: Node,
+/// `receiver.name()`: the method of the receiver's type, which the linker finds. What this
+/// file says about it counts if it can't.
+fn method_ref<'t>(
+    receiver: Node<'t>,
     name: &str,
     from: &str,
     source: &[u8],
-    ctx: &FileContext,
+    ctx: &FileContext<'t>,
 ) -> (String, RefTarget) {
-    if receiver.kind() == "self" {
-        return own_member(name, from, ctx).unwrap_or_else(|| (name.to_string(), ctx.scope.own()));
+    let known = if receiver.kind() == "self" {
+        own_member(name, from, ctx).unwrap_or_else(|| (name.to_string(), ctx.scope.own()))
+    } else {
+        match receiver_type(receiver, source, ctx) {
+            Some(segments) => typed_member_ref(&segments, name, from, ctx),
+            None => untyped_method(name),
+        }
+    };
+    followed(ctx.values.value(receiver), receiver, name, known, ctx)
+}
+
+/// The method `name` of `of`, used at `at`, with what is known about it without its type.
+fn followed<'t>(
+    of: Value,
+    at: Node<'t>,
+    name: &str,
+    (to_name, otherwise): (String, RefTarget),
+    ctx: &FileContext<'t>,
+) -> (String, RefTarget) {
+    if of == Value::Unknown {
+        return (to_name, otherwise);
     }
-    match receiver_type(receiver, source, ctx) {
-        Some(segments) => typed_member_ref(&segments, name, from, ctx),
-        None => untyped_method(name),
+    let follow = Follow {
+        module: ctx.values.types.names.module(at.start_byte()).to_string(),
+        types: ctx.values.around(at),
+        of,
+        member: name.to_string(),
+        is_called: true,
+        otherwise: Some(Box::new(otherwise)),
+    };
+    (to_name, RefTarget::Follow(Box::new(follow)))
+}
+
+/// Records that the code at `at` reads or sets the field `name` of `of`.
+fn emit_field<'t>(
+    of: Value,
+    at: Node<'t>,
+    name: &str,
+    from: &str,
+    ctx: &FileContext<'t>,
+    out: &mut Vec<RefDecl>,
+) {
+    // The parts of a tuple have no names, and aren't indexed.
+    if of == Value::Unknown || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return;
+    }
+    out.push(RefDecl {
+        from_qualified_path: from.to_string(),
+        to_name: name.to_string(),
+        kind: EdgeKind::References,
+        to_target: RefTarget::Follow(Box::new(Follow {
+            module: ctx.values.types.names.module(at.start_byte()).to_string(),
+            types: ctx.values.around(at),
+            of,
+            member: name.to_string(),
+            is_called: false,
+            otherwise: None,
+        })),
+    });
+}
+
+/// Records the fields that a struct expression sets or a struct pattern reads.
+fn emit_named_fields<'t>(
+    node: Node<'t>,
+    source: &[u8],
+    from: &str,
+    ctx: &FileContext<'t>,
+    out: &mut Vec<RefDecl>,
+) {
+    let (path, fields) = match node.kind() {
+        "struct_expression" => (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body").map(named_children),
+        ),
+        _ => (node.child_by_field_name("type"), Some(named_children(node))),
+    };
+    let Some(path) = path.filter(|path| !ctx.values.is_case(*path)) else {
+        return;
+    };
+    let of = ctx.values.matched(path);
+    for field in fields.into_iter().flatten() {
+        let name = match field.kind() {
+            "field_initializer" => field_text(field, "field", source),
+            "field_pattern" => field_text(field, "name", source),
+            "shorthand_field_initializer" => {
+                let name = named_children(field).pop();
+                name.and_then(|name| name.utf8_text(source).ok())
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            emit_field(of.clone(), node, name, from, ctx, out);
+        }
     }
 }
 
@@ -780,11 +887,11 @@ pub(crate) fn prepend_module(base: &str, rest: &str) -> String {
 /// tree to read here (see `scan_macro_calls`), only the tokens in front of the name: a `::`
 /// run is a path qualifier, a `.` makes it a method call on the token before it, and
 /// neither means a bare name.
-pub(crate) fn macro_ref(
-    ident: Node,
+pub(crate) fn macro_ref<'t>(
+    ident: Node<'t>,
     from: &str,
     source: &[u8],
-    ctx: &FileContext,
+    ctx: &FileContext<'t>,
 ) -> (String, RefTarget) {
     let name = ident.utf8_text(source).unwrap_or_default();
     let mut segments: Vec<String> = Vec::new();
@@ -831,7 +938,19 @@ pub(crate) fn macro_ref(
 }
 
 /// `receiver.name` inside a macro: `self.name`, `binding.name`, or `anything.field.name`.
-pub(crate) fn macro_method_ref(
+pub(crate) fn macro_method_ref<'t>(
+    receiver: Node<'t>,
+    name: &str,
+    from: &str,
+    source: &[u8],
+    ctx: &FileContext<'t>,
+) -> (String, RefTarget) {
+    let known = macro_method_known(receiver, name, from, source, ctx);
+    followed(ctx.values.token(receiver), receiver, name, known, ctx)
+}
+
+/// `macro_method_ref`, as far as this file says it.
+fn macro_method_known(
     receiver: Node,
     name: &str,
     from: &str,
@@ -863,12 +982,12 @@ pub(crate) fn macro_method_ref(
 /// the enclosing function. `current_fn` is `None` outside any function body, so a call
 /// expression found there (e.g. in a `const` initializer) is silently unattributed
 /// rather than mis-attributed.
-pub(crate) fn collect_refs(
-    node: Node,
+pub(crate) fn collect_refs<'t>(
+    node: Node<'t>,
     source: &[u8],
     prefix: &str,
     current_fn: Option<&str>,
-    ctx: &FileContext,
+    ctx: &FileContext<'t>,
     out: &mut Vec<RefDecl>,
 ) {
     let mut cursor = node.walk();
@@ -889,6 +1008,24 @@ pub(crate) fn collect_refs(
                         collect_refs(body, source, prefix, Some(&qualified), ctx, out);
                     }
                 }
+            }
+            // A macro whose arguments can be read like those of a call (see `opened`).
+            "call_expression" if ctx.values.is_macro(child) => {
+                if let Some(args) = child.child_by_field_name("arguments") {
+                    collect_refs(args, source, prefix, current_fn, ctx, out);
+                }
+            }
+            "field_expression" => {
+                let field = field_text(child, "field", source);
+                let of = child.child_by_field_name("value");
+                // `rows.collect::<Vec<_>>()` calls it.
+                let is_called = node.kind() == "generic_function";
+                if let (Some(from), Some(field), Some(of), false) =
+                    (current_fn, field, of, is_called)
+                {
+                    emit_field(ctx.values.value(of), child, field, from, ctx, out);
+                }
+                collect_refs(child, source, prefix, current_fn, ctx, out);
             }
             "call_expression" => {
                 if let (Some(from), Some(func)) =
@@ -938,7 +1075,7 @@ pub(crate) fn collect_refs(
                     collect_refs(body, source, &new_prefix, current_fn, ctx, out);
                 }
             }
-            "mod_item" => {
+            "mod_item" | "trait_item" => {
                 if let (Some(name), Some(body)) = (
                     field_text(child, "name", source),
                     child.child_by_field_name("body"),
@@ -1006,6 +1143,7 @@ pub(crate) fn collect_refs(
                 let name = child.child_by_field_name(name_field);
                 if let (Some(from), Some(name)) = (current_fn, name) {
                     emit_type_refs(name, source, from, ctx, out);
+                    emit_named_fields(child, source, from, ctx, out);
                 }
                 let mut fields = child.walk();
                 for field in child.children(&mut fields) {
@@ -1032,6 +1170,7 @@ pub(crate) fn collect_refs(
                     for part in child.children(&mut parts) {
                         if Some(part) != guard {
                             emit_variant_refs(part, source, from, ctx, out);
+                            emit_matched_fields(part, source, from, ctx, out);
                         }
                     }
                 }
@@ -1045,6 +1184,22 @@ pub(crate) fn collect_refs(
                 collect_refs(child, source, prefix, current_fn, ctx, out);
             }
         }
+    }
+}
+
+/// Records the fields that the struct patterns in the pattern of a match arm read.
+fn emit_matched_fields<'t>(
+    node: Node<'t>,
+    source: &[u8],
+    from: &str,
+    ctx: &FileContext<'t>,
+    out: &mut Vec<RefDecl>,
+) {
+    if node.kind() == "struct_pattern" {
+        emit_named_fields(node, source, from, ctx, out);
+    }
+    for inner in named_children(node) {
+        emit_matched_fields(inner, source, from, ctx, out);
     }
 }
 
@@ -1243,11 +1398,11 @@ pub(crate) fn is_path_callee(callee: Node) -> bool {
 /// identifier-like token immediately followed (as its next sibling) by a
 /// parenthesized `token_tree` is treated as a call to that name. Recurses into nested
 /// token trees (nested macro/call arguments) to catch calls at any depth.
-pub(crate) fn scan_macro_calls(
-    node: Node,
+pub(crate) fn scan_macro_calls<'t>(
+    node: Node<'t>,
     source: &[u8],
     from: &str,
-    ctx: &FileContext,
+    ctx: &FileContext<'t>,
     out: &mut Vec<RefDecl>,
 ) {
     let mut cursor = node.walk();
@@ -1282,11 +1437,11 @@ pub(crate) fn scan_macro_calls(
 /// counts only when this file imports or declares it, since a macro's tokens are full of
 /// locals. A name followed by `(` is a call (`scan_macro_calls` has it), one followed by
 /// `::` or `!` is a qualifier or a macro, and one after `.` is a field or method.
-pub(crate) fn macro_value_ref(
-    ident: Node,
+pub(crate) fn macro_value_ref<'t>(
+    ident: Node<'t>,
     source: &[u8],
     from: &str,
-    ctx: &FileContext,
+    ctx: &FileContext<'t>,
 ) -> Option<RefDecl> {
     let name = ident.utf8_text(source).ok()?;
     if ctx.bindings.get(name, ident.start_byte()).is_some() {

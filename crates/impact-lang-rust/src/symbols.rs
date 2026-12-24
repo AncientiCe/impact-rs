@@ -97,6 +97,21 @@ pub(crate) fn push_enum_variants(
     }
 }
 
+/// Indexes the fields a struct gives names.
+fn push_fields(out: &mut Vec<SymbolDecl>, prefix: &str, item: Node, source: &[u8]) {
+    let Some(body) = item.child_by_field_name("body") else {
+        return;
+    };
+    let mut cursor = body.walk();
+    for field in body.children(&mut cursor) {
+        if field.kind() == "field_declaration" {
+            if let Some(name) = field_text(field, "name", source) {
+                push(out, NodeKind::Value, prefix, name, field, false);
+            }
+        }
+    }
+}
+
 pub(crate) fn has_test_attribute(function_item: Node, source: &[u8]) -> bool {
     let mut sibling = function_item.prev_sibling();
     while let Some(node) = sibling {
@@ -157,6 +172,7 @@ pub(crate) fn walk(
             "struct_item" => {
                 if let Some(name) = field_text(child, "name", source) {
                     push(out, NodeKind::Type, prefix, name, child, false);
+                    push_fields(out, &join_path(prefix, name), child, source);
                     if config.event_strategy == EventStrategy::NamingConvention
                         && name.ends_with(config.event_naming_suffix.as_str())
                     {
@@ -179,6 +195,11 @@ pub(crate) fn walk(
             "trait_item" => {
                 if let Some(name) = field_text(child, "name", source) {
                     push(out, NodeKind::Trait, prefix, name, child, false);
+                    // Those of its functions that have a body: a type can do without its own.
+                    if let Some(body) = child.child_by_field_name("body") {
+                        let new_prefix = join_path(prefix, name);
+                        walk(body, source, &new_prefix, config, methods, out);
+                    }
                 }
             }
             "impl_item" => {
