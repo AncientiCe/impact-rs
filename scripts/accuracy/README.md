@@ -27,7 +27,7 @@ Python, TypeScript and Rust, 200 functions per project that both versions index,
 
 The changes were made on these same six projects, with other functions.
 
-Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" here and in the next table is the code released as 0.14.0. Nothing in 0.15.0 is meant to change calls in Go or Kotlin:
+Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" here and in the next table is the code released as 0.14.0. In 0.15.0 these projects keep every call listed there, and gain uses of fields and what is behind a Kotlin guard:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
