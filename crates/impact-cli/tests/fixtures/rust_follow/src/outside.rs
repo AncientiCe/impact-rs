@@ -84,3 +84,22 @@ impl<T> Tap<T> {
 pub fn through_what_every_type_gets(door: &Door) -> bool {
     door.accept().unwrap().tapped().drip()
 }
+
+pub trait Render {
+    fn render(self) -> u8;
+}
+
+impl Render for () {
+    fn render(self) -> u8 {
+        0
+    }
+}
+
+pub fn nothing() -> u8 {
+    ().render()
+}
+
+/// What `freeze` of another crate gives isn't known, which doesn't make it `()`.
+pub fn unknown(bytes: bytes::BytesMut) -> u8 {
+    bytes.freeze().render()
+}

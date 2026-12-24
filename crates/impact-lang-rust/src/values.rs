@@ -14,7 +14,7 @@ use crate::methods::impl_type_name;
 use crate::names::{Named, Names};
 use crate::opened::Opened;
 use crate::references::{path_segments, starts_uppercase};
-use crate::types::{named_children, plain, Types, View, TUPLE};
+use crate::types::{named_children, plain, Types, View, TUPLE, UNIT};
 use crate::{field_text, join_path};
 
 /// How large what a variable is set to can get before it isn't followed any further.
@@ -626,7 +626,7 @@ impl<'a> Values<'a> {
             "char_literal" => library("char"),
             "boolean_literal" => library("bool"),
             "integer_literal" | "float_literal" => library(""),
-            "unit_expression" => library(""),
+            "unit_expression" => library(UNIT),
             "type_cast_expression" => field("type").map_or(Value::Unknown, |of| self.stated(of)),
             "index_expression" => {
                 let children = children();

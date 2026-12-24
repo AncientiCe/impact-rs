@@ -7,7 +7,7 @@ use impact_core::{EdgeKind, ParameterShape, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::methods::{impl_type_name, Methods};
-use crate::types::{named_children, plain, without_references, Types, View};
+use crate::types::{named_children, plain, without_references, Types, View, UNIT};
 use crate::{field_text, join_path};
 
 pub(crate) struct Facts<'a> {
@@ -204,7 +204,7 @@ impl<'a> Facts<'a> {
                 let takes = takes.into_iter().flatten();
                 let takes = takes.filter_map(|p| p.child_by_field_name("type"));
                 let takes = takes.map(|of| (shape(), written(of))).collect();
-                let gives = field("return_type").map_or(plain(""), written);
+                let gives = field("return_type").map_or(plain(UNIT), written);
                 let mut cursor = node.walk();
                 let is_async = node
                     .children(&mut cursor)

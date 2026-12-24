@@ -74,10 +74,10 @@ fn kind(of: &Type) -> Kind {
         "JoinHandle" | "ScopedJoinHandle" => Kind::Task,
         "Poll" => Kind::Poll,
         "tuple" => Kind::Tuple,
-        PLAIN | "str" | "String" | "char" | "bool" | "OsStr" | "OsString" | "Path" | "PathBuf"
-        | "CStr" | "CString" | "Duration" | "Instant" | "SystemTime" | "u8" | "u16" | "u32"
-        | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32"
-        | "f64" => Kind::Plain,
+        PLAIN | "()" | "str" | "String" | "char" | "bool" | "OsStr" | "OsString" | "Path"
+        | "PathBuf" | "CStr" | "CString" | "Duration" | "Instant" | "SystemTime" | "u8" | "u16"
+        | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+        | "f32" | "f64" => Kind::Plain,
         _ => Kind::Other,
     }
 }

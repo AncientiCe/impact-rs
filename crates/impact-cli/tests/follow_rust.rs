@@ -196,3 +196,11 @@ fn what_other_crates_have_a_part_in_is_not_lost() {
         all("Probable", &["outside::after_a_made_method"])
     );
 }
+
+#[test]
+fn what_is_not_known_is_not_taken_for_the_unit_type() {
+    let project = Project::index("rust_follow");
+    let users = project.direct("change signature of outside::()::render");
+    let certain: Vec<_> = users.iter().filter(|(_, tier)| tier == "Exact").collect();
+    assert_eq!(certain, [&("outside::nothing".into(), "Exact".into())]);
+}

@@ -76,6 +76,9 @@ pub(crate) fn named_children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
         .collect()
 }
 
+/// The type of what gives nothing.
+pub(crate) const UNIT: &str = "()";
+
 pub(crate) fn plain(name: &str) -> Written {
     Written::Named(name.to_string(), Vec::new())
 }
@@ -275,7 +278,7 @@ impl<'a> Types<'a> {
         match node.kind() {
             "reference_type" | "pointer_type" => inner(field("type")),
             "primitive_type" => plain(self.text(node)),
-            "unit_type" => plain(""),
+            "unit_type" => plain(UNIT),
             "type_identifier" | "identifier" => {
                 self.by_name(self.text(node), Vec::new(), node, parameters)
             }
@@ -317,7 +320,7 @@ impl<'a> Types<'a> {
                 });
                 let gives = match field("return_type") {
                     Some(gives) => self.written(gives, parameters),
-                    None => plain(""),
+                    None => plain(UNIT),
                 };
                 Written::Function(takes.collect(), Box::new(gives))
             }
