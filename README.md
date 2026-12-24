@@ -309,7 +309,7 @@ How often each tier is right, measured against language servers on twenty open-s
 | Python | ✅ | pytest `test_` prefix | FastAPI, Flask | — |
 | Go | ✅ | `TestXxx` in `_test.go` | `net/http` Go 1.22+ (`mux.HandleFunc("POST /payments", h)`) | SQL literals in `Exec` / `Query` / `QueryRow` (also `Context` variants) |
 | Kotlin | ✅ | JUnit `@Test` | — | — |
-| Swift | ✅ | XCTest `test…` methods on `XCTestCase` | — | — |
+| Swift | ✅ | XCTest `test…` methods on `XCTestCase`, Swift Testing `@Test` | — | — |
 | C++ | ✅ (including out-of-line `Type::method` definitions) | GoogleTest `TEST…(Suite, Name)` and Catch2 `TEST_CASE("title")` / `SCENARIO("title")` blocks | — | — |
 
 Go database detection recognizes literal query arguments by method name, including
@@ -508,7 +508,7 @@ The engine (`impact-core`) is language-agnostic. Each language is a separate ada
 | [`impact-lang-python`](crates/impact-lang-python) | Python: functions, classes, methods, pytest, FastAPI/Flask routes. |
 | [`impact-lang-go`](crates/impact-lang-go) | Go: functions, types, receiver methods, `go test`, `net/http` routes. |
 | [`impact-lang-kotlin`](crates/impact-lang-kotlin) | Kotlin: functions, classes, methods, JUnit. |
-| [`impact-lang-swift`](crates/impact-lang-swift) | Swift: functions, types, initializers, computed properties, overloads, XCTest. |
+| [`impact-lang-swift`](crates/impact-lang-swift) | Swift: functions, types, initializers, computed properties, overloads, XCTest and Swift Testing. |
 | [`impact-lang-cpp`](crates/impact-lang-cpp) | C++: functions, classes/structs, constructors, overloads, out-of-line definitions, GoogleTest and Catch2 blocks. |
 | [`impact-cli`](crates/impact-cli) | The `impact` binary. The CLI and the MCP server share one computation layer (`ops.rs`), so their results always agree. |
 

@@ -1617,3 +1617,12 @@ fn cpp_names_in_a_namespace_a_macro_opens_are_no_members() {
     assert_eq!(sure(&project, printf, "Probable"), ["by_namespace"]);
     assert_eq!(sure(&project, printf, "Heuristic"), ["by_library"]);
 }
+
+/// The one specialization that writes a constructor was taken for the only one there is.
+#[test]
+fn cpp_a_constructor_of_one_specialization_is_not_certain() {
+    let project = Project::index("cpp_specializations");
+    let constructor = "lists::Printer::Printer";
+    assert_eq!(sure(&project, constructor, "Exact"), Vec::<String>::new());
+    assert_eq!(sure(&project, constructor, "Probable"), ["print_number"]);
+}

@@ -320,8 +320,25 @@ impl<'g> Names<'g> {
         found
             .iter()
             .filter(|(named, _)| !named.is_partial() || !has_whole(last_segment(named.path)))
-            .map(|(named, confidence)| (named.node.id.clone(), *confidence))
+            .map(|(named, confidence)| {
+                let confidence = match self.is_special(named, &used.module) {
+                    true => confidence.weaker(Confidence::Probable),
+                    false => *confidence,
+                };
+                (named.node.id.clone(), confidence)
+            })
             .collect()
+    }
+
+    /// Whether only a special case of a C++ template has this member: which one is used, the
+    /// name of the template doesn't say.
+    fn is_special(&self, member: &Named, module: &str) -> bool {
+        let Some((of, _)) = member.path.rsplit_once("::") else {
+            return false;
+        };
+        let types = self.by_name.get(last_segment(of)).into_iter().flatten();
+        let mut types = types.filter(|t| t.path == of && t.is_type());
+        member.node.language == "cpp" && types.any(Named::is_partial) && !is_in(member, module)
     }
 
     /// The constructors of the type at `path` that take `given`.

@@ -30,6 +30,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 - C++: `shop::format()` is no longer listed as a possible call of a type's member `format`
   when a macro opens the namespace, and a bare `printf()` is no longer a certain call of a
   project's own function of that name.
+- C++: a member that only a specialization of a template has (`struct formatter<Row>`) is
+  `probable` rather than `exact`, as the name `formatter` doesn't say which one is used.
 - Swift: `.init()` or `.init(x)` is no longer listed as a possible call of every type's
   initializer when the type can't be worked out.
 
