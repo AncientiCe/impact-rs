@@ -4,6 +4,8 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-24
+
 ### Changed
 
 - Go, Kotlin, Swift and C++: `remove field User.email` reports what reads, writes or sets that
