@@ -28,7 +28,7 @@ use crate::adapter::{RefDecl, RefTarget};
 use crate::graph::{Confidence, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
 use crate::linker::{without_variant, CONSTRUCTORS};
 use crate::receivers::library;
-use crate::receivers::{Fact, Modules, Receivers, Says, Type, Value, Written};
+use crate::receivers::{Fact, Modules, Receivers, Says, Type, Value, Written, EVERY};
 
 /// A use of a member. The reference's `to_name` is what `otherwise` goes with.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,9 +48,6 @@ pub struct Follow {
 
 /// How many types standing for each other are gone through for a member.
 const MAX_BEHIND: usize = 8;
-
-/// The place of members that every type gets.
-const EVERY: &str = "*";
 
 /// The facts of the languages this handles, with the name and the language of each, once every
 /// member is with its type.
@@ -82,6 +79,14 @@ impl<'g> Facts<'g> {
             .filter(|n| matches!(n.kind, NodeKind::Type | NodeKind::Trait))
             .map(|n| n.qualified_path.as_str())
             .collect();
+        // The other names of types, by their paths.
+        let mut aliases: HashMap<String, (&Written, &str)> = HashMap::new();
+        for (name, _, fact) in &all {
+            if let (Says::Means(written), true) = (&fact.says, fact.types.is_empty()) {
+                let path = format!("::{}::{name}", fact.module);
+                aliases.insert(path, (written, &fact.module));
+            }
+        }
         let mut meant = HashMap::new();
         for (name, _, fact) in &all {
             let (Says::Means(written), Some(place)) = (&fact.says, fact.types.first()) else {
@@ -91,9 +96,20 @@ impl<'g> Facts<'g> {
             if !is_place || types.contains(place.trim_start_matches("::")) {
                 continue;
             }
+            let (mut written, mut from) = (written, fact.module.as_str());
+            for _ in 0..MAX_BEHIND {
+                let Written::In(module, name, _) = written else {
+                    break;
+                };
+                let path = modules.locate(from, module, name);
+                let Some(alias) = path.and_then(|path| aliases.get(&path)) else {
+                    break;
+                };
+                (written, from) = *alias;
+            }
             let real = match written {
                 Written::In(module, name, _) => modules
-                    .locate(&fact.module, module, name)
+                    .locate(from, module, name)
                     .unwrap_or_else(|| name.clone()),
                 Written::Named(name, _) => name.clone(),
                 Written::Any => EVERY.to_string(),
@@ -207,12 +223,7 @@ impl<'g> Followed<'g> {
             _ => self.on(&of, used, 0)?,
         };
         if found.is_empty() {
-            let every = Type::Named {
-                path: EVERY.to_string(),
-                is_declared: true,
-                arguments: Vec::new(),
-            };
-            let every = self.own(&every, used).into_iter();
+            let every = self.own(&Type::every(), used).into_iter();
             found.extend(every.map(|n| (n.id.clone(), Confidence::Probable)));
         }
         let mut seen = HashSet::new();
@@ -319,9 +330,9 @@ impl<'g> Followed<'g> {
 
     /// The members that `of` has itself or from the nearest type it extends.
     fn own(&self, of: &Type, used: &Follow) -> Vec<&'g Node> {
-        let extended = self.receivers.with_extended(of).into_iter();
-        let mut members = extended.filter_map(|t| match t {
-            Type::Named { path, .. } => Some(self.at(&path, used)),
+        let extended = self.receivers.with_extended(of);
+        let mut members = extended.iter().filter_map(|t| match t {
+            Type::Named { path, .. } => Some(self.at(path, used)),
             _ => None,
         });
         members.find(|own| !own.is_empty()).unwrap_or_default()

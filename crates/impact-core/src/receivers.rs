@@ -5,8 +5,9 @@
 //! a `Value`, with the variables of the function already replaced by what they are set to,
 //! and what every declaration gives as a `Fact`. This puts the two together.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -185,8 +186,11 @@ pub enum Says {
     Extends(Vec<(String, Written)>, Vec<Written>),
 }
 
+/// The place of members that every type gets.
+pub(crate) const EVERY: &str = "*";
+
 /// A type that has been found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Type {
     Unknown,
     Named {
@@ -251,6 +255,15 @@ impl Type {
         }
     }
 
+    /// What has the members that every type gets.
+    pub(crate) fn every() -> Self {
+        Type::Named {
+            path: EVERY.to_string(),
+            is_declared: true,
+            arguments: Vec::new(),
+        }
+    }
+
     fn outside(name: &str, arguments: Vec<Type>) -> Self {
         Type::Named {
             path: name.to_string(),
@@ -309,6 +322,8 @@ pub(crate) struct Receivers<'g> {
     steps: Cell<usize>,
     /// For a language with imports.
     imported: Option<Imported<'g>>,
+    /// What was found out about the types each type extends.
+    extended: RefCell<HashMap<Type, Rc<Vec<Type>>>>,
 }
 
 /// What a language with imports needs besides: there a type's path is its whole one, with
@@ -498,7 +513,8 @@ impl<'g> Receivers<'g> {
             Value::Own => self.own(scope),
             Value::Base => {
                 let own = self.own(scope);
-                let mut extended = self.with_extended(&own).into_iter().skip(1);
+                let extended = self.with_extended(&own);
+                let mut extended = extended.iter().skip(1).cloned();
                 match self.imported {
                     // The next of them that has the member, whichever that is.
                     Some(_) => Type::All(extended.collect()),
@@ -581,9 +597,16 @@ impl<'g> Receivers<'g> {
                 };
                 let given = |of: &Type, name: &str| {
                     let gives = self.value(gives, scope, depth);
-                    self.ask_library(of, name, depth, &|of| {
+                    let found = self.ask_library(of, name, depth, &|of| {
                         imported.library.given(of, name, &gives)
-                    })
+                    });
+                    // A type here that extends one from outside can have members nobody sees.
+                    match of {
+                        Type::Named {
+                            is_declared: true, ..
+                        } if is_nameless(&found) => Type::Unknown,
+                        _ => found,
+                    }
                 };
                 match &**callee {
                     Value::Member(of, name) => {
@@ -847,7 +870,7 @@ impl<'g> Receivers<'g> {
         {
             return None;
         }
-        for of in self.with_extended(of) {
+        for of in self.with_extended(of).iter() {
             let Type::Named { path, .. } = &of else {
                 continue;
             };
@@ -868,7 +891,7 @@ impl<'g> Receivers<'g> {
                         module: &fact.module,
                         types: &fact.types,
                         own: None,
-                        holder: Some(&of),
+                        holder: Some(of),
                     };
                     return Some(self.written(written, scope, depth + 1));
                 }
@@ -962,7 +985,20 @@ impl<'g> Receivers<'g> {
     }
 
     /// A type, and then every type it extends.
-    pub(crate) fn with_extended(&self, of: &Type) -> Vec<Type> {
+    pub(crate) fn with_extended(&self, of: &Type) -> Rc<Vec<Type>> {
+        if let Some(known) = self.extended.borrow().get(of) {
+            return known.clone();
+        }
+        let found = Rc::new(self.find_extended(of));
+        // Giving up says nothing for the next one that asks.
+        if self.steps.get() < MAX_STEPS {
+            let mut known = self.extended.borrow_mut();
+            known.insert(of.clone(), found.clone());
+        }
+        found
+    }
+
+    fn find_extended(&self, of: &Type) -> Vec<Type> {
         let mut found = vec![of.clone()];
         let mut seen = HashSet::new();
         let mut next = 0;
@@ -1011,7 +1047,7 @@ impl<'g> Receivers<'g> {
         if members.is_empty() {
             return Vec::new();
         }
-        for of in self.with_extended(of) {
+        for of in self.with_extended(of).iter() {
             let Type::Named { path, .. } = &of else {
                 continue;
             };
@@ -1072,6 +1108,10 @@ impl<'g> Receivers<'g> {
                 if self.is_unclear(of, name) {
                     return Type::Unknown;
                 }
+                let every = Type::every();
+                if self.imported.is_some() && is_nameless(of) && self.declares(&every, name) {
+                    return self.member_of(&every, name, given, depth);
+                }
                 self.library(of, name, given, depth).or(|| {
                     next.map_or(Type::Unknown, |next| {
                         self.member(&next, name, given, depth + 1)
@@ -1092,7 +1132,6 @@ impl<'g> Receivers<'g> {
     /// Whether `of` is something from outside the project that isn't known any closer, and the
     /// project adds a member of this name to such types.
     pub(crate) fn is_unclear(&self, of: &Type, name: &str) -> bool {
-        let is_nameless = |of: &Type| matches!(of, Type::Named { path, is_declared: false, .. } if path.is_empty());
         let is_added = |fact: &&Fact| {
             let own = fact.types.first();
             matches!(fact.says, Says::Gives(..)) && own.is_some_and(|own| !self.is_type(own))
@@ -1466,9 +1505,11 @@ impl<'g> Receivers<'g> {
                     return found;
                 }
                 if let Some(imported) = self.imported {
-                    let extended = self.with_extended(&of).into_iter();
-                    let mut targets = extended.map(|one| (imported.library.target(&one), one));
-                    let target = targets.find(|(target, one)| target != one);
+                    let extended = self.with_extended(&of);
+                    let mut targets = extended
+                        .iter()
+                        .map(|one| (imported.library.target(one), one));
+                    let target = targets.find(|(target, one)| target != *one);
                     return target.map_or(of, |(target, _)| target);
                 }
                 match path.as_str() {
@@ -1704,6 +1745,11 @@ fn part(of: &Type, at: usize) -> Type {
         Type::Named { path, .. } if path.is_empty() => of.clone(),
         _ => Type::Unknown,
     }
+}
+
+/// Whether it is something from outside the project that isn't known any closer.
+fn is_nameless(of: &Type) -> bool {
+    matches!(of, Type::Named { path, is_declared: false, .. } if path.is_empty())
 }
 
 fn itself(of: Type) -> Type {
