@@ -103,3 +103,15 @@ fn reexported_type_path_does_not_reach_a_same_named_method_on_another_type() {
         "no server function calls Cache::open, got {direct:?}"
     );
 }
+
+/// `kit` only passes the whole crate on, as `pub extern crate store_core as store;`.
+#[test]
+fn a_call_through_a_crate_that_another_passes_on_is_a_direct_caller() {
+    let report = change("change signature of Ledger::new");
+    let caller = "apps::server::src::kit_ledger";
+    let mut direct = report["direct"].as_array().unwrap().iter();
+    assert!(
+        direct.any(|d| d["path"] == caller && d["confidence"] == "Exact"),
+        "expected {caller} in {report}"
+    );
+}

@@ -608,6 +608,17 @@ def prepare(root, settings, build):
         sys.exit(f"{root.name} doesn't build:\n{built.stdout[-3000:]}")
 
 
+def index_with(impact, root, index):
+    shutil.rmtree(index, ignore_errors=True)
+    subprocess.run(
+        [impact, "index", str(root), "--cache-dir", str(index)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        env={**os.environ, "IMPACT_NO_ANALYTICS": "1", "IMPACT_NO_UPDATE_CHECK": "1"},
+    )
+    return Project(root, index / "cache.sqlite")
+
+
 def measure(name, settings, args):
     root = args.work / "projects" / name
     index = args.work / "index" / name
@@ -617,14 +628,7 @@ def measure(name, settings, args):
         # An earlier run fetched them. They aren't the project's own code.
         command = ["git", "submodule", "--quiet", "deinit", "--force", "--all"]
         subprocess.run(command, cwd=root, check=True)
-    shutil.rmtree(index, ignore_errors=True)
-    subprocess.run(
-        [args.impact, "index", str(root), "--cache-dir", str(index)],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        env={**os.environ, "IMPACT_NO_ANALYTICS": "1", "IMPACT_NO_UPDATE_CHECK": "1"},
-    )
-    project = Project(root, index / "cache.sqlite")
+    project = index_with(args.impact, root, index)
     prepare(root, settings, build)
     not_loaded = settings.get("not_loaded", [])
     if settings["server"] == "clangd":
@@ -637,6 +641,11 @@ def measure(name, settings, args):
     sampled = project.properties if args.of == "properties" else project.functions
     if args.of == "initializers":
         sampled = [function for function in sampled if name_of(function.path) == "init"]
+    if args.also_in:
+        other = index_with(args.also_in, root, index.with_name(f"{name}-other"))
+        place = lambda s: (s.file, s.line, name_of(s.path))
+        known = {place(s) for s in (other.properties if args.of == "properties" else other.functions)}
+        sampled = [symbol for symbol in sampled if place(symbol) in known]
     candidates = sorted(sampled, key=lambda s: (s.file, s.line, s.path))
     random.Random(args.seed).shuffle(candidates)
     server = LanguageServer(settings["server"], root, args.work, build)
@@ -757,6 +766,11 @@ def main():
     parser.add_argument("projects", nargs="*", metavar="project", help=", ".join(projects))
     parser.add_argument("--work", type=pathlib.Path, required=True, help="where to clone and index")
     parser.add_argument("--impact", default="impact", help="the impact binary to measure")
+    parser.add_argument(
+        "--also-in",
+        metavar="IMPACT",
+        help="another impact binary: sample only what both index, to compare the two",
+    )
     parser.add_argument("--sample", type=int, default=200, help="functions per project")
     parser.add_argument(
         "--of",

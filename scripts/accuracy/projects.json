@@ -12,12 +12,14 @@
   "hono": {
     "url": "https://github.com/honojs/hono",
     "commit": "602ee7762c7fe2e1152a64ab963fdd38f190c0a7",
-    "server": "typescript"
+    "server": "typescript",
+    "not_loaded": ["adapters/", "build/"]
   },
   "zod": {
     "url": "https://github.com/colinhacks/zod",
     "commit": "03e2223d5bdf5c0ff97d2eeb59ce9aa608d10c4a",
-    "server": "typescript"
+    "server": "typescript",
+    "not_loaded": ["packages/bench/", "packages/integration/", "packages/resolution/", "packages/treeshake/", "scripts/", "play.ts"]
   },
   "ripgrep": {
     "url": "https://github.com/BurntSushi/ripgrep",

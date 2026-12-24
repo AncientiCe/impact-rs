@@ -1454,27 +1454,46 @@ impl<'g> Located<'g> {
     }
 
     fn look(&self, from: &str, module: &str, name: &str) -> Option<String> {
-        let (resolver, module) = self.within(from, module)?;
+        let (resolver, mut module) = self.within(from, module)?;
+        for _ in 0..MAX_REEXPORT_STEPS {
+            if let Some(found) = self.look_in(from, &resolver, &module, name) {
+                return Some(found);
+            }
+            // `kit::store` can be another module that `kit` passes on as `store`.
+            let (outer, last) = module.rsplit_once("::")?;
+            let reexports = &resolver.evidence.reexports;
+            module = reexports.namespace_of(outer, last, &mut Vec::new())?;
+        }
+        None
+    }
+
+    fn look_in(
+        &self,
+        from: &str,
+        resolver: &Resolver<'g>,
+        module: &str,
+        name: &str,
+    ) -> Option<String> {
         if let Some((head, rest)) = name.split_once("::") {
             let reexports = &resolver.evidence.reexports;
-            if let Some(inner) = reexports.namespace_of(&module, head, &mut Vec::new()) {
+            if let Some(inner) = reexports.namespace_of(module, head, &mut Vec::new()) {
                 return self.locate(from, &inner, rest);
             }
         }
         let told = self
-            .told_in(&module, name)
-            .or_else(|| self.told_through(&resolver, &module, name, &mut Vec::new()));
+            .told_in(module, name)
+            .or_else(|| self.told_through(resolver, module, name, &mut Vec::new()));
         if told.is_some() {
             return told;
         }
         if name == "default" {
-            if let [id] = &resolver.in_module_default(&module)[..] {
+            if let [id] = &resolver.in_module_default(module)[..] {
                 return resolver.path_of(id).map(|path| format!("::{path}"));
             }
         }
         // Code is inside its own module, whose private names it sees.
         let inside = format!("{from}::{MODULE_SCOPE}");
-        let found = resolver.locate(&inside, &module, name).and_then(|found| {
+        let found = resolver.locate(&inside, module, name).and_then(|found| {
             // Something deeper down that has the name of a module isn't what is meant.
             let path = match module.is_empty() {
                 true => name.to_string(),
@@ -1485,7 +1504,7 @@ impl<'g> Located<'g> {
             (!is_elsewhere).then(|| format!("::{}", without_variant(found)))
         });
         found.or_else(|| {
-            let told = self.told_at_crate_root(from, &module, name)?;
+            let told = self.told_at_crate_root(from, module, name)?;
             Some(format!("::{told}"))
         })
     }

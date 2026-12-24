@@ -67,6 +67,9 @@ fn calls_go_to_the_type_they_are_made_on() {
         "handed",
         "inferred",
         "listed",
+        "loadHere",
+        "loadLater",
+        "loadWhole",
         "looped",
         "mapped",
         "maybe",
@@ -139,4 +142,13 @@ fn removing_a_field_reaches_what_uses_it() {
         ["destructured", "makes"]
     );
     assert_eq!(project.users("remove variant Color::Red", "Exact"), ["red"]);
+}
+
+#[test]
+fn what_a_module_loaded_later_has_is_found() {
+    let project = Project::index();
+    let users = project.users("change signature of shop::makeUser", "Exact");
+    for user in ["loadHere", "loadLater", "loadWhole"] {
+        assert!(users.iter().any(|u| u == user), "{user}: {users:?}");
+    }
 }

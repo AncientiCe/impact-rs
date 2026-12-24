@@ -31,6 +31,9 @@ const MAX_DEPTH: usize = 40;
 /// How many types something can be of before nothing is known about it.
 const MAX_CHOICES: usize = 4;
 
+/// The name in `Value::In` that stands for the whole module.
+pub const WHOLE: &str = "*";
+
 /// A type as it is written.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Written {
@@ -73,7 +76,8 @@ pub enum Value {
     /// A name that isn't a variable of the function: a member of a type around, a function, a
     /// variable outside every type, or a type.
     Name(String),
-    /// What a module has under a name: a type, a function or a variable.
+    /// What a module has under a name: a type, a function or a variable. `WHOLE` is the module
+    /// itself.
     In(String, String),
     /// `self`, `this`.
     Own,
@@ -446,6 +450,7 @@ impl<'g> Receivers<'g> {
     pub(crate) fn namespace(&self, value: &Value, from: &str) -> Option<String> {
         let imported = self.imported?;
         let (module, name) = match value {
+            Value::In(module, name) if name == WHOLE => return Some(module.clone()),
             Value::In(module, name) => (module.clone(), name),
             Value::Member(of, name) => (self.namespace(of, from)?, name),
             _ => return None,

@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use impact_core::receivers::{Value, Written};
+use impact_core::receivers::{Value, Written, WHOLE};
 use impact_core::visible::Given;
 use tree_sitter::Node;
 
@@ -29,9 +29,6 @@ const MAX_LEVELS: usize = 90;
 
 /// How many parts of an object literal are looked at.
 const MAX_PARTS: usize = 40;
-
-/// Stands for everything a module has.
-const WHOLE: &str = "*";
 
 /// The object that has what every file can use without importing it.
 const GLOBAL: &str = "globalThis";
@@ -282,11 +279,35 @@ impl<'t> Reader<'t> {
         }
         let callee = call.child_by_field_name("function")?;
         if !matches!(self.text(callee), "require" | "import") {
-            return None;
+            // `const load = () => import('./shop')`
+            let name = Some(callee).filter(|callee| callee.kind() == "identifier")?;
+            let (binding, _) = self.scopes.value(self.text(name), name.start_byte())?;
+            let From::Variable(declarator) = binding.from else {
+                return None;
+            };
+            let load = declarator.child_by_field_name("value")?;
+            let import = load
+                .child_by_field_name("body")?
+                .child_by_field_name("function")?;
+            let is_import = binding.steps.is_empty() && import.kind() == "import";
+            return self.loaded(import.parent().filter(|_| is_import)?);
         }
         let specifier = first_named(call.child_by_field_name("arguments")?)?;
         let specifier = ts_string_text(specifier, self.source.as_bytes())?;
         resolve_specifier(&self.file_path, &specifier, &self.adapter.path_aliases)
+    }
+
+    /// Whether the name at `node` is one that `const { open } = require('./shop')` gives the
+    /// whole file.
+    pub(crate) fn is_import(&self, node: Node<'t>) -> bool {
+        let Some((binding, true)) = self.scopes.value(self.text(node), node.start_byte()) else {
+            return false;
+        };
+        let From::Variable(declarator) = binding.from else {
+            return false;
+        };
+        let value = declarator.child_by_field_name("value");
+        value.is_some_and(|value| self.loaded(value).is_some())
     }
 
     /// What a name that is bound inside a function or block stands for at `node`.

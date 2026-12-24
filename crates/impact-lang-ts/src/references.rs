@@ -820,7 +820,8 @@ pub(crate) fn collect_refs<'t>(
                     Some(value) => Some(value),
                     None => Some(child),
                 };
-                if let Some((of, name)) = bound.and_then(|b| scope.reader.taken_from(b)) {
+                let taken = bound.filter(|b| !scope.reader.is_import(*b));
+                if let Some((of, name)) = taken.and_then(|b| scope.reader.taken_from(b)) {
                     let from = current_fn.unwrap_or(&module_scope);
                     scope.push_read(of, name, child, from, out);
                 }

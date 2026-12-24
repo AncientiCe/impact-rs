@@ -120,3 +120,17 @@ export function helps() {
 export function handsOn(greet: () => void) {
   greet()
 }
+
+const loadShop = () => import('./shop')
+async function loadLater() {
+  const { makeUser } = await loadShop()
+  return makeUser().greet()
+}
+async function loadHere() {
+  const { makeUser: make } = await import('./shop')
+  return make().greet()
+}
+async function loadWhole() {
+  const shop = await import('./shop')
+  return shop.makeUser().greet()
+}

@@ -9,3 +9,7 @@ fn main() {
 fn spare_stores() -> Vec<store_core::Store> {
     [8u32, 16].into_iter().map(store_core::Store::open).collect()
 }
+
+fn kit_ledger() -> kit::store::Ledger {
+    kit::store::Ledger::new()
+}
