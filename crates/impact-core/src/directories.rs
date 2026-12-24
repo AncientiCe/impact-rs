@@ -106,7 +106,7 @@ impl<'g> Directories<'g> {
             })
             .collect();
         let any_interface = graph.nodes().any(|n| n.is_abstract);
-        if facts.is_empty() && !any_interface {
+        if facts.is_empty() && !any_interface && !refs.iter().any(Self::handles) {
             return found;
         }
 

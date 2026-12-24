@@ -1344,8 +1344,14 @@ impl<'a> References<'a> {
                 .children_by_field_name("condition", &mut cursor)
                 .filter(|c| c.is_named())
                 .collect();
+            // `is Box if box.isFull()`: the second only counts once the first holds.
+            let is_guarded = matches!(conditions[..], [first, guard]
+                if self.source[first.end_byte()..guard.start_byte()].trim_start().starts_with("if"));
             let mut narrowed = Vec::new();
             for condition in &conditions {
+                if is_guarded {
+                    self.locals.append(&mut narrowed);
+                }
                 match condition.kind() {
                     "type_test" => {
                         let is_negated = self.text(*condition).starts_with('!');
@@ -1362,7 +1368,7 @@ impl<'a> References<'a> {
                     }
                 }
             }
-            if let [_] = conditions[..] {
+            if conditions.len() == 1 || is_guarded {
                 self.locals.extend(narrowed);
             }
             for part in named_children(entry) {

@@ -6,8 +6,9 @@
 //! sight throughout it, so which file a name is declared in is for the linker to find (see
 //! `impact_core::visible`).
 //!
-//! Tests are recognized by XCTest's convention: a `test`-prefixed method of a class that
-//! inherits `XCTestCase`. The prefix alone would be too ordinary a word.
+//! Tests are recognized by XCTest's convention, a `test`-prefixed method of a class that
+//! inherits `XCTestCase` (the prefix alone would be too ordinary a word), and by Swift
+//! Testing's `@Test`.
 
 mod references;
 mod values;
@@ -155,12 +156,14 @@ impl<'t> Outline<'t> {
     ) {
         for node in named_children(around) {
             let mut add = |kind: NodeKind, name: &str, takes: Option<Vec<Parameter<'t>>>| {
+                let is_named_test = is_test_case && name.starts_with("test");
                 self.found.push(Declared {
                     node,
                     kind,
                     path: join_path(prefix, name),
                     owner: owner.map(str::to_string),
-                    is_test: is_test_case && takes.is_some() && name.starts_with("test"),
+                    is_test: takes.is_some()
+                        && (is_named_test || has_test_attribute(node, self.source)),
                     takes,
                 });
             };
@@ -318,6 +321,17 @@ fn holds_function(node: Node) -> bool {
 
 fn contains_call(node: Node) -> bool {
     is_call(node) || named_children(node).into_iter().any(contains_call)
+}
+
+/// Whether Swift Testing runs this: `@Test("a title") func adds()`.
+fn has_test_attribute(declaration: Node, source: &str) -> bool {
+    child_of_kind(declaration, "modifiers")
+        .map(named_children)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.kind() == "attribute")
+        .filter_map(|m| child_of_kind(m, "user_type"))
+        .any(|name| matches!(text(name, source), "Test" | "Testing.Test"))
 }
 
 fn is_private(declaration: Node, source: &str) -> bool {

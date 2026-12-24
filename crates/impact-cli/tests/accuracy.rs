@@ -1458,3 +1458,48 @@ fn cpp_overloads_are_chosen_by_the_types_of_arguments() {
         assert_eq!(sure(&project, &overload, "Probable"), ["FindUnknown"]);
     }
 }
+
+/// Nothing in this project has a type to follow: no results, fields or interfaces.
+#[test]
+fn go_calls_are_found_where_no_function_gives_anything() {
+    let project = Project::index("go_only_functions");
+    assert_eq!(project.direct("main::setUp"), exact(&["main::init"]));
+    assert_eq!(project.direct("run::run"), exact(&["main::main"]));
+}
+
+/// The grammar doesn't know `is Box if box.isFull() ->`, and lost the whole file over it.
+#[test]
+fn kotlin_guards_in_a_when_are_read() {
+    let project = Project::index("kotlin_when_guards");
+    for (symbol, callers) in [
+        ("Shop::Box::open", &["Use::after", "Use::openAll"][..]),
+        ("Shop::Box::isFull", &["Use::openAll"]),
+        ("Shop::Bag::open", &["Use::openAll"]),
+        ("Shop::allowed", &["Use::openAll", "Use::plain"]),
+        ("Shop::label", &["Use::openAll", "Use::plain"]),
+    ] {
+        assert_eq!(project.direct(symbol), exact(callers), "{symbol}");
+    }
+}
+
+/// `@Test` makes a function a test wherever it stands, and whatever its name.
+#[test]
+fn swift_testing_functions_are_tests() {
+    let project = Project::index("swift_testing");
+    let report = project.run(&["change", "change signature of Prices::price"], "");
+    let mut tests: Vec<&str> = report["affected_tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["path"].as_str().unwrap())
+        .collect();
+    tests.sort_unstable();
+    let suite = "Prices::PriceTests";
+    let expected = [
+        format!("{suite}::each"),
+        format!("{suite}::onMain"),
+        format!("{suite}::plain"),
+        "Prices::free".to_string(),
+    ];
+    assert_eq!(tests, expected);
+}

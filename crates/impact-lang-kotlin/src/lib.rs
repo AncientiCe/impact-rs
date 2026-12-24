@@ -47,7 +47,8 @@ impl LanguageAdapter for KotlinAdapter {
         parser.set_language(&Self::language())?;
         let tree = parser
             .parse(
-                with_plain_strings(&without_context_parameters(source)).as_ref(),
+                with_plain_strings(&with_plain_conditions(&without_context_parameters(source)))
+                    .as_ref(),
                 None,
             )
             .ok_or_else(|| anyhow::anyhow!("tree-sitter failed to parse {}", path.display()))?;
@@ -149,6 +150,78 @@ fn without_context_parameters(source: &str) -> Cow<'_, str> {
     }
     shown.push_str(&source[from..]);
     Cow::Owned(shown)
+}
+
+/// `source` with the guards of a `when` written as one more condition, which the grammar
+/// knows: `is Box if full ->` as `is Box ,  full ->`, and `else if full ->` as `full ->`.
+/// Everything else stays where it is.
+fn with_plain_conditions(source: &str) -> Cow<'_, str> {
+    let mut shown: Option<String> = None;
+    for (at, _) in source
+        .match_indices("if ")
+        .chain(source.match_indices("if("))
+    {
+        let before = source[..at].trim_end();
+        let line = source[..at].rsplit('\n').next().unwrap_or("");
+        let is_code = !line.contains("//") && line.matches('"').count().is_multiple_of(2);
+        // Behind a type or a value, where no `if` can begin.
+        let is_behind = before.ends_with(|c: char| {
+            c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '>' | '?' | '"' | '\'')
+        }) && !before.ends_with("->")
+            && !source[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        if !is_code || !is_behind || !is_guard(&source[at + 2..]) {
+            continue;
+        }
+        let shown = shown.get_or_insert_with(|| source.to_string());
+        let start = before.strip_suffix("else").map(str::len);
+        match start {
+            Some(start)
+                if !before[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_') =>
+            {
+                let blank: String = source[start..at + 2]
+                    .chars()
+                    .map(|c| if c == '\n' { '\n' } else { ' ' })
+                    .collect();
+                shown.replace_range(start..at + 2, &blank);
+            }
+            _ => shown.replace_range(at..at + 2, ", "),
+        }
+    }
+    shown.map_or(Cow::Borrowed(source), Cow::Owned)
+}
+
+/// Whether the condition `behind` starts with leads straight to a `->`.
+fn is_guard(behind: &str) -> bool {
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut last = ' ';
+    for (at, c) in behind.char_indices() {
+        match c {
+            '"' if last != '\\' => in_string = !in_string,
+            _ if in_string => {}
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => return false,
+            ')' | ']' | '}' => depth -= 1,
+            '>' if depth == 0 && last == '-' => {
+                return !behind[..at].split_whitespace().any(|word| word == "else");
+            }
+            ';' if depth == 0 => return false,
+            '\n' if depth == 0 => {
+                let goes_on = ["&&", "||", "->"];
+                let next = behind[at..].trim_start();
+                let so_far = behind[..at].trim_end();
+                if !goes_on
+                    .iter()
+                    .any(|o| so_far.ends_with(o) || next.starts_with(o))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        last = c;
+    }
+    false
 }
 
 /// `source` with every `$$"..."` turned into the plain string that means the same, which is
