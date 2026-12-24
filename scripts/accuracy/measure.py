@@ -480,7 +480,7 @@ class Score:
         self.right = collections.Counter()
         self.listed = collections.Counter()
         self.misses = []
-        self.wrong = []
+        self.wrong = collections.defaultdict(list)
 
     def add(self, project, function, references, unwritten, not_loaded, server=None, identity=None):
         name = name_of(function.path)
@@ -547,8 +547,8 @@ class Score:
                     continue
             self.listed[tier] += 1
             self.right[tier] += is_real
-            if not is_real and tier == "Exact":
-                self.wrong.append(f"{function.path} <= {symbol.path} ({symbol.file}:{symbol.line})")
+            if not is_real:
+                self.wrong[tier].append(f"{function.path} <= {symbol.path} ({symbol.file}:{symbol.line})")
 
 
 def percent(part, whole):
@@ -744,7 +744,9 @@ def measure(name, settings, args):
         print(f"{name}: skipped {score.undecided} callers clangd can't decide on", file=sys.stderr)
     if score.unanswered:
         print(f"{name}: skipped {score.unanswered} functions not in the build", file=sys.stderr)
-    for title, found in (("missed", score.misses), ("wrong exact", score.wrong)):
+    errors = [("missed", score.misses)]
+    errors += [(f"wrong {tier.lower()}", score.wrong[tier]) for tier in TIERS]
+    for title, found in errors:
         for line in random.Random(0).sample(found, min(args.show, len(found))):
             print(f"  {title}: {line}", file=sys.stderr)
 

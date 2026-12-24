@@ -101,7 +101,7 @@ impl<'g> Directories<'g> {
                 r.kind == EdgeKind::HasType
                     && !matches!(
                         r.to_target,
-                        RefTarget::Declarations(_) | RefTarget::Visible(_)
+                        RefTarget::Declarations(_) | RefTarget::Visible(_) | RefTarget::Fact(_)
                     )
             })
             .collect();

@@ -10,6 +10,7 @@
 //! inherits `XCTestCase`. The prefix alone would be too ordinary a word.
 
 mod references;
+mod values;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -112,12 +113,16 @@ struct Declared<'t> {
     /// The type it is a member of.
     owner: Option<String>,
     /// What a function takes.
-    takes: Option<Vec<Parameter>>,
+    takes: Option<Vec<Parameter<'t>>>,
     is_test: bool,
 }
 
-struct Parameter {
+struct Parameter<'t> {
     shape: ParameterShape,
+    /// What the function itself calls it.
+    name: &'t str,
+    /// Its type.
+    of: Option<Node<'t>>,
     type_name: String,
 }
 
@@ -149,7 +154,7 @@ impl<'t> Outline<'t> {
         is_test_case: bool,
     ) {
         for node in named_children(around) {
-            let mut add = |kind: NodeKind, name: &str, takes: Option<Vec<Parameter>>| {
+            let mut add = |kind: NodeKind, name: &str, takes: Option<Vec<Parameter<'t>>>| {
                 self.found.push(Declared {
                     node,
                     kind,
@@ -250,7 +255,7 @@ fn taken(of: &Declared, show: impl Fn(&Parameter) -> String, between: &str) -> O
 
 /// The parameters of a function. The grammar puts a default value behind its parameter,
 /// not in it.
-fn parameters(function: Node, source: &str) -> Vec<Parameter> {
+fn parameters<'t>(function: Node<'t>, source: &'t str) -> Vec<Parameter<'t>> {
     let mut found: Vec<Parameter> = Vec::new();
     let mut cursor = function.walk();
     let is_subscript = function.kind() == "subscript_declaration";
@@ -275,9 +280,10 @@ fn parameters(function: Node, source: &str) -> Vec<Parameter> {
             true => "_",
             false => text(*label, source),
         };
-        let type_name = named_children(child)
+        let of = named_children(child)
             .into_iter()
-            .rfind(|c| c.kind() != "simple_identifier")
+            .rfind(|c| c.kind() != "simple_identifier");
+        let type_name = of
             .map(|c| text(c, source).split_whitespace().collect::<Vec<_>>())
             .unwrap_or_default();
         let is_variadic = text(child, source).trim_end().ends_with("...")
@@ -289,6 +295,8 @@ fn parameters(function: Node, source: &str) -> Vec<Parameter> {
                 is_variadic,
                 is_function: holds_function(child),
             },
+            name: names.last().map_or("", |name| text(*name, source)),
+            of,
             // `::` separates the parts of a path.
             type_name: type_name.join(" ").replace("::", "."),
         });

@@ -16,6 +16,7 @@
 
 mod macros;
 mod references;
+mod values;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

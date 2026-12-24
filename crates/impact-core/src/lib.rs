@@ -9,6 +9,7 @@ pub mod graph;
 pub mod indexer;
 mod library;
 pub mod linker;
+pub mod receivers;
 pub mod scope;
 pub mod typed;
 pub mod visible;

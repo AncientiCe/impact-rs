@@ -1,8 +1,10 @@
 //! What the code of a C++ file calls, constructs and hands on.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use impact_core::receivers::Value;
 use impact_core::visible::{Given, Place, Use};
 use impact_core::{EdgeKind, FileAst, NodeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
@@ -64,6 +66,8 @@ pub(crate) fn extract(ast: &FileAst, outline: &[Declared]) -> Vec<RefDecl> {
         module: module_prefix(&ast.path),
         paths: outline.iter().map(|d| (d.node.id(), d)).collect(),
         found: Vec::new(),
+        stack: Vec::new(),
+        declaring: RefCell::default(),
     };
     let module = module_scope(&ast.path);
     let around = Around {
@@ -78,22 +82,26 @@ pub(crate) fn extract(ast: &FileAst, outline: &[Declared]) -> Vec<RefDecl> {
 
 /// Where code sits.
 #[derive(Clone)]
-struct Around<'t> {
+pub(crate) struct Around<'t> {
     /// The path of the symbol it is part of.
-    symbol: &'t str,
-    /// The types around it, the nearest first.
-    types: Vec<String>,
+    pub(crate) symbol: &'t str,
+    /// The path of each type around it, the nearest first.
+    pub(crate) types: Vec<String>,
     /// The names of parameters and variables.
     locals: Rc<HashSet<&'t str>>,
     /// Whether it is inside a function.
-    is_code: bool,
+    pub(crate) is_code: bool,
 }
 
-struct Reader<'t> {
-    source: &'t str,
-    module: String,
+pub(crate) struct Reader<'t> {
+    pub(crate) source: &'t str,
+    pub(crate) module: String,
     paths: HashMap<usize, &'t Declared<'t>>,
-    found: Vec<RefDecl>,
+    pub(crate) found: Vec<RefDecl>,
+    /// The nodes being read, the innermost last.
+    pub(crate) stack: Vec<Node<'t>>,
+    /// What can declare something in each block that was looked at.
+    pub(crate) declaring: RefCell<HashMap<usize, Rc<Vec<Node<'t>>>>>,
 }
 
 impl<'t> Reader<'t> {
@@ -118,12 +126,19 @@ impl<'t> Reader<'t> {
     }
 
     fn read(&mut self, node: Node<'t>, around: &Around<'t>) {
+        self.stack.push(node);
+        self.read_inside(node, around);
+        self.stack.pop();
+    }
+
+    fn read_inside(&mut self, node: Node<'t>, around: &Around<'t>) {
         let entered = self
             .paths
             .get(&node.id())
             .copied()
             .map(|declared| self.enter(node, declared, around));
         let around = entered.as_ref().unwrap_or(around);
+        self.note(node, around);
         match node.kind() {
             "call_expression" => self.call(node, around),
             "new_expression" => {
@@ -195,7 +210,12 @@ impl<'t> Reader<'t> {
             NodeKind::Type => {
                 let name = node.child_by_field_name("name");
                 let name = name.map_or("", |n| text(n, self.source));
-                entered.types.insert(0, segments(name).join("::"));
+                let name = segments(name).join("::");
+                let path = match entered.types.first() {
+                    Some(outer) => format!("{outer}::{name}"),
+                    None => name,
+                };
+                entered.types.insert(0, path);
                 if let Some(bases) = child_of_kind(node, "base_class_clause") {
                     for base in named_children(bases)
                         .into_iter()
@@ -321,8 +341,18 @@ impl<'t> Reader<'t> {
                 // `block->Base::Read(1)`
                 _ if !outer.is_empty() => Place::Named(outer.join("::")),
                 "this" => Place::Own(around.types.clone()),
-                _ if LIBRARY.contains(&name.as_str()) => Place::Builtin,
-                _ => Place::Unknown,
+                _ => {
+                    let is_builtin = LIBRARY.contains(&name.as_str());
+                    match self.receiver_here(callee) {
+                        Value::Unknown if is_builtin => Place::Builtin,
+                        Value::Unknown => Place::Unknown,
+                        of => Place::On {
+                            of: Box::new(of),
+                            types: around.types.clone(),
+                            is_builtin,
+                        },
+                    }
+                }
             };
             self.refer(around, EdgeKind::Calls, name, place, given);
         }
@@ -486,7 +516,7 @@ impl<'t> Reader<'t> {
 }
 
 /// What a call gives.
-fn given(arguments: Option<Node>) -> Vec<Given> {
+pub(crate) fn given(arguments: Option<Node>) -> Vec<Given> {
     let arguments = arguments.map(named_children).unwrap_or_default();
     arguments
         .into_iter()

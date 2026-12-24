@@ -492,8 +492,11 @@ impl<'g> Resolver<'g> {
                 }
             }
             RefTarget::Unscoped => self.resolve(&r.to_name),
-            // `Typed` has the first two, `Visible` the last.
-            RefTarget::Expression(_) | RefTarget::Declarations(_) | RefTarget::Visible(_) => None,
+            // `Typed` has the first two, `Visible` the others.
+            RefTarget::Expression(_)
+            | RefTarget::Declarations(_)
+            | RefTarget::Visible(_)
+            | RefTarget::Fact(_) => None,
         }
     }
 

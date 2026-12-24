@@ -25,7 +25,7 @@ pub struct MethodShape {
     pub is_local: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ParameterShape {
     /// What a call has to name the argument, `_` for nothing.
     pub label: String,

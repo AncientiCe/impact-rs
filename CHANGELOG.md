@@ -4,6 +4,23 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- Swift and C++: a call or property read goes to the type its receiver has, followed through
+  variables, function results, properties, closures, generics, casts, smart pointers,
+  iterators, aliases and inheritance in any file of the project. `cart.add(row)` used to go to
+  every `add` that takes such arguments. On 200 functions each of six projects, both versions
+  find 99% of the real callers, right `exact` callers went from 1,300 to 2,714, and callers
+  listed as `heuristic` from 8,164 to 3,407. Indexing takes longer: about 3 seconds instead
+  of 2 for the 196 files of SwiftFormat.
+- Swift: `.init()` or `.init(x)` is no longer listed as a possible call of every type's
+  initializer when the type can't be worked out.
+
+### Fixed
+
+- Swift: a computed property is found when an enum case, or a type of the same name in
+  another package, has a stored member called the same.
+
 ## [0.14.0] - 2026-12-24
 
 ### Added

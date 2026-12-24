@@ -62,45 +62,55 @@ clikt and detekt are the projects the Kotlin changes were made on, with other fu
 
 The two versions index different functions, so their samples differ.
 
-Swift, 200 functions per project, seed 60221, measured in Docker on 2026-12-24:
+Swift, 200 functions per project, seed 52907, measured in Docker on 2026-12-24. "Unreleased" is the code after 0.14.0, which follows the type of what a method is called on:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
-| swift-argument-parser | 0.13.0 | 61% (256/419) | 81% (77/95) | 79% (124/156) | 22% (56/259) |
-| | now | 99% (496/502) | 94% (131/140) | 71% (210/296) | 40% (155/387) |
-| SwiftFormat | 0.13.0 | 92% (765/830) | 50% (361/727) | 60% (378/634) | 20% (28/138) |
-| | now | 99% (1930/1940) | 100% (386/386) | 82% (1358/1666) | 39% (186/471) |
-| Vapor | 0.13.0 | 93% (826/884) | 95% (358/376) | 58% (98/169) | 10% (368/3605) |
-| | now | 99% (905/915) | 98% (406/416) | 77% (311/404) | 10% (188/1877) |
+| swift-argument-parser | 0.14.0 | 99% (442/447) | 97% (91/94) | 85% (219/258) | 40% (132/326) |
+| | unreleased | 99% (442/447) | 99% (283/287) | 64% (153/240) | 14% (6/44) |
+| SwiftFormat | 0.14.0 | 100% (1402/1409) | 100% (496/496) | 71% (669/948) | 65% (237/366) |
+| | unreleased | 99% (1399/1409) | 100% (923/923) | 54% (468/862) | 57% (8/14) |
+| Vapor | 0.14.0 | 100% (945/947) | 99% (110/111) | 74% (269/362) | 22% (566/2533) |
+| | unreleased | 100% (946/947) | 96% (514/534) | 67% (348/516) | 18% (84/464) |
 
-C++, 200 functions per project (0.13.0 indexes 184 in fmt), seed 8417, measured in Docker on 2026-12-23:
+C++, 200 functions per project, the same seed and day:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
-| LevelDB | 0.13.0 | 82% (422/514) | 97% (237/244) | 90% (94/105) | 26% (92/357) |
-| | now | 100% (716/716) | 100% (447/448) | 84% (152/182) | 25% (179/705) |
-| fmt | 0.13.0 | 32% (120/379) | 49% (33/68) | 27% (37/135) | 5% (61/1327) |
-| | now | 95% (302/318) | 83% (191/229) | 23% (136/590) | 5% (168/3119) |
-| Catch2 | 0.13.0 | 81% (314/390) | 100% (58/58) | 67% (2/3) | 57% (262/458) |
-| | now | 99% (305/309) | 96% (23/24) | 80% (239/299) | 19% (106/549) |
+| LevelDB | 0.14.0 | 100% (648/648) | 99% (382/384) | 80% (116/145) | 37% (217/585) |
+| | unreleased | 100% (648/648) | 99% (675/679) | 40% (34/86) | 60% (6/10) |
+| fmt | 0.14.0 | 93% (339/366) | 86% (207/240) | 24% (121/498) | 4% (152/3996) |
+| | unreleased | 92% (338/366) | 87% (301/347) | 18% (84/466) | 3% (94/2821) |
+| Catch2 | 0.14.0 | 98% (296/302) | 93% (14/15) | 90% (313/349) | 20% (73/358) |
+| | unreleased | 98% (296/302) | 95% (18/19) | 86% (376/439) | 11% (6/54) |
 
-0.13.0 doesn't index Swift initializers or computed properties. `--of` samples those instead of functions:
+Over the six projects, both versions find 99% of the callers (4,072 and 4,069 of 4,119). The unreleased one lists twice as many right callers as `exact` (2,714 instead of 1,300) and far fewer guesses as `heuristic` (3,407 instead of 8,164). A smaller share of its `probable` callers is right, because the clear ones are now `exact` and what stays is mostly overloads it can't tell apart.
 
-| Project | Sampled | Callers found | `exact` right | `probable` right | `heuristic` right |
-|---|---|---|---|---|---|
-| swift-argument-parser | 200 initializers | 95% (924/974) | 97% (456/468) | 28% (467/1654) | 22% (5/23) |
-| SwiftFormat | all 68 initializers | 100% (3335/3341) | 100% (3151/3151) | 14% (184/1302) | none |
-| Vapor | 200 initializers | 96% (794/830) | 97% (555/570) | 75% (166/222) | 26% (89/338) |
-| swift-argument-parser | 200 properties | 97% (565/580) | 99% (201/203) | 86% (150/174) | 20% (214/1087) |
-| SwiftFormat | 200 properties | 78% (2819/3613) | 99% (104/105) | 99% (2108/2121) | 20% (607/2988) |
-| Vapor | 200 properties | 99% (747/751) | 96% (73/76) | 60% (93/155) | 17% (582/3397) |
+`--of` samples Swift initializers or computed properties instead of functions:
+
+| Project | Sampled | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|---|
+| swift-argument-parser | 200 initializers | 0.14.0 | 95% (924/974) | 97% (456/468) | 28% (467/1654) | 22% (5/23) |
+| | | unreleased | 99% (963/974) | 97% (522/537) | 27% (445/1632) | 0% (0/34) |
+| SwiftFormat | all 68 initializers | 0.14.0 | 100% (3335/3341) | 100% (3151/3151) | 14% (184/1302) | none |
+| | | unreleased | 100% (3336/3341) | 100% (3196/3196) | 11% (140/1258) | none |
+| Vapor | 200 initializers | 0.14.0 | 96% (818/852) | 98% (602/614) | 75% (158/211) | 22% (74/336) |
+| | | unreleased | 98% (839/852) | 98% (754/768) | 55% (68/123) | 18% (33/186) |
+| swift-argument-parser | 200 properties | 0.14.0 | 98% (571/584) | 99% (197/199) | 83% (146/175) | 21% (228/1095) |
+| | | unreleased | 98% (571/584) | 99% (435/439) | 44% (76/171) | 17% (60/350) |
+| SwiftFormat | 200 properties | 0.14.0 | 95% (3606/3796) | 100% (78/78) | 95% (2829/2973) | 31% (699/2254) |
+| | | unreleased | 95% (3601/3796) | 100% (3385/3385) | 48% (169/351) | 23% (47/206) |
+| Vapor | 200 properties | 0.14.0 | 99% (448/452) | 96% (85/89) | 65% (153/235) | 11% (211/1854) |
+| | | unreleased | 99% (447/452) | 98% (321/328) | 33% (53/161) | 15% (74/509) |
+
+0.13.0 found between 32% and 93% of the callers of functions in these projects, measured on other samples, and didn't index Swift initializers or computed properties.
 
 The Swift and C++ changes were made on these same six projects, with other functions, so there is no project here that was only measured afterwards. swift-argument-parser and SwiftFormat have so few initializers that every sample has the same ones.
 
 What `impact` still gets wrong there:
 
-- It doesn't follow the type of what a Swift or C++ method is called on. `cart.add(row)` goes to every `add` that takes such arguments, as `probable` or `heuristic`.
-- Swift or C++ code that the parser can't read can lose the type around it. Nearly all of SwiftFormat's missed properties are uses of one rule, `indent`, whose file is like that.
+- It doesn't look at the types of arguments. A call goes to every overload that takes as many arguments with the same labels, as `probable`. Most of the wrong `probable` results are such calls.
+- Swift or C++ code that the parser can't read can lose the type around it, and the names it declares.
 - In a template, `clangd` often can't say which function a call goes to, and lists none. Many of the wrong `exact` results in fmt are such calls.
 
 ## Running it
@@ -133,7 +143,7 @@ docker run --rm -v "$PWD:/repo:ro" -v impact-accuracy:/work -e CARGO_TARGET_DIR=
 
 `swift.Dockerfile` does it for `argument-parser swiftformat vapor`, and `cpp.Dockerfile` for `leveldb fmt catch2`. The script builds the Swift projects with their tests before measuring, and configures the C++ ones with CMake.
 
-Each other project takes up to about a minute. `--show` prints missed callers and wrong `exact` results. `--seed` picks other functions. `--of initializers` and `--of properties` sample those of the Swift projects. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
+Each other project takes up to about a minute. `--show` prints missed callers and the wrong results of each kind. `--seed` picks other functions. `--of initializers` and `--of properties` sample those of the Swift projects. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
 
 ## What counts
 
@@ -146,9 +156,9 @@ Each other project takes up to about a minute. `--show` prints missed callers an
 - For Go, methods that implement an interface's method, and those of an interface something implements, are left out (between 6 and 127 per project here), because `gopls` answers for all of them at once.
 - For Kotlin, methods that override or are overridden are left out (between 119 and 125 per project here), because the Kotlin server counts a call of an override as a call of the overridden method.
 - Callers of Kotlin code in Java files are left out, because `impact` doesn't read Java.
-- For Swift and C++, members that override, are overridden or implement a protocol's member are left out (between 0 and 81 per project here), for the same reason.
-- For Swift and C++, missing a reference doesn't count where the function's name isn't written. The servers also list C++ conversions, macros and variables like `Slice text("abc")`, and Swift result builders: up to 3,576 references per project, most of them Catch2's `REQUIRE` and `CHECK`. `impact` finds some of those, which counts as right.
-- For C++, references and listed callers are left out if the server can't tell what they go to, as in a template where that depends on a type. That is 1,677 in fmt and between 15 and 193 elsewhere. Macros that `impact` took for functions are left out too (12 in fmt, 8 in Catch2).
+- For Swift and C++, members that override, are overridden or implement a protocol's member are left out (between 0 and 75 per project here), for the same reason.
+- For Swift and C++, missing a reference doesn't count where the function's name isn't written. The servers also list C++ conversions, macros and variables like `Slice text("abc")`, and Swift result builders: up to 479 references per project here, and thousands if the sample has what Catch2's `REQUIRE` and `CHECK` use. `impact` finds some of those, which counts as right.
+- For C++, references and listed callers are left out if the server can't tell what they go to, as in a template where that depends on a type. That is 1,703 in fmt, 311 in Catch2 and 18 in LevelDB. Macros that `impact` took for functions are left out too (7 in fmt, 8 in Catch2).
 - Swift files outside the package and C++ files outside the build are left out, such as SwiftFormat's `Snapshots/` and four of LevelDB's tests. So is Vapor's OpenAPI module, which its default build leaves empty.
 - Callers in chi's `_examples/` are not checked, because `gopls` doesn't load it. Functions only built with a tag that isn't set are left out.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.

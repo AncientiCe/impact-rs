@@ -1,0 +1,1294 @@
+//! Follows what a method is called on to its type, for Swift and C++: `cart.rows[0].scan()`
+//! is the `scan` of whatever the `rows` of a `Cart` hold.
+//!
+//! The adapter sees one file at a time. It writes down what stands in front of the method as
+//! a `Value`, with the variables of the function already replaced by what they are set to,
+//! and what every declaration gives as a `Fact`. This puts the two together.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::graph::ParameterShape;
+use crate::visible::{fit, Given};
+
+/// How many steps one expression is followed for before giving up on it.
+const MAX_STEPS: usize = 2000;
+
+/// How deep declarations are followed into each other: a property set to what a function
+/// gives, which is what another one holds.
+const MAX_DEPTH: usize = 40;
+
+/// How many types something can be of before nothing is known about it.
+const MAX_CHOICES: usize = 4;
+
+/// A type as it is written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Written {
+    /// One that says nothing here, like a type parameter of the function around.
+    Unknown,
+    /// `shop::Box<Cart>`. Swift's `[Row]` is an `Array<Row>`. An optional is what it wraps,
+    /// and a reference what it refers to.
+    Named(String, Vec<Written>),
+    /// `(row: Row, Int)`.
+    Tuple(Vec<(String, Written)>),
+    /// What a function takes and gives.
+    Function(Vec<Written>, Box<Written>),
+    /// A pointer or an array.
+    Pointer(Box<Written>),
+    /// `Priced & Labeled`.
+    All(Vec<Written>),
+}
+
+/// An expression, as far as its type can depend on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Value {
+    Unknown,
+    /// Something of this type.
+    Of(Written),
+    /// The type itself.
+    Type(Written),
+    /// A name that isn't a variable of the function: a member of a type around, a function, a
+    /// variable outside every type, or a type.
+    Name(String),
+    /// `self`, `this`.
+    Own,
+    /// What `self` is as one of the type it extends: `super`.
+    Base,
+    Member(Box<Value>, String),
+    Call(Box<Value>, Vec<Given>),
+    /// `rows[0]`
+    Index(Box<Value>, Vec<Given>),
+    /// `*row`
+    Target(Box<Value>),
+    /// `row` in front of `->`.
+    Pointed(Box<Value>),
+    /// `&row`
+    Pointer(Box<Value>),
+    /// What a loop over it goes through.
+    Element(Box<Value>),
+    /// One of the things it is made of, or that a function is given.
+    Part(Box<Value>, usize),
+    /// What the case of an enum of this type carries.
+    Payload(Box<Value>, String, usize),
+    /// Some of them: `[row, other]`.
+    List(Box<Value>),
+    /// The first of the two whose type is known.
+    Either(Box<Value>, Box<Value>),
+    /// What a closure is given that a call hands on.
+    Given {
+        /// What is called.
+        to: Box<Value>,
+        given: Vec<Given>,
+        /// Which of the arguments the closure is.
+        argument: usize,
+        /// Which of the closure's parameters is meant, and how many it names.
+        parameter: usize,
+        count: usize,
+    },
+    /// What a call wants as its argument number so and so.
+    Wanted {
+        to: Box<Value>,
+        given: Vec<Given>,
+        argument: usize,
+    },
+}
+
+/// What a declaration says about types. The reference carrying it has the declared name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Fact {
+    /// The module path of the file.
+    pub module: String,
+    /// The path of each type around the declaration, the nearest first. A type is around
+    /// itself.
+    pub types: Vec<String>,
+    pub says: Says,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Says {
+    /// A variable or property holds this.
+    Holds(Value),
+    /// A function takes and gives this.
+    Gives(Vec<(ParameterShape, Written)>, Value),
+    /// The name is another one for this type.
+    Means(Written),
+    /// A type with these type parameters, and what they have to be, extends these types.
+    Extends(Vec<(String, Written)>, Vec<Written>),
+}
+
+/// A type that has been found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Type {
+    Unknown,
+    Named {
+        /// Its path without the file: `shop::Cart::Options`. Where it isn't declared in the
+        /// project, its last name.
+        path: String,
+        is_declared: bool,
+        arguments: Vec<Type>,
+    },
+    /// The type itself and not something of it.
+    Itself(Box<Type>),
+    Tuple(Vec<(String, Type)>),
+    Function(Vec<Type>, Box<Type>),
+    Pointer(Box<Type>),
+    All(Vec<Type>),
+    /// One of these. Which one can't be told.
+    OneOf(Vec<Type>),
+}
+
+impl Type {
+    /// What all of these are, or one of them is, leaving out those that aren't known.
+    fn one_of(types: impl IntoIterator<Item = Type>) -> Self {
+        let mut found: Vec<Type> = Vec::new();
+        for one in types {
+            let several = match one {
+                Type::Unknown => continue,
+                Type::OneOf(several) => several,
+                one => vec![one],
+            };
+            for one in several {
+                if !found.contains(&one) {
+                    found.push(one);
+                }
+            }
+        }
+        match found.len() {
+            0 => Type::Unknown,
+            1 => found.remove(0),
+            count if count <= MAX_CHOICES => Type::OneOf(found),
+            _ => Type::Unknown,
+        }
+    }
+
+    /// What `next` makes of this, or of each it can be.
+    fn then(&self, next: impl Fn(&Type) -> Type) -> Type {
+        match self {
+            Type::OneOf(types) => Type::one_of(types.iter().map(next)),
+            one => next(one),
+        }
+    }
+
+    fn outside(name: &str, arguments: Vec<Type>) -> Self {
+        Type::Named {
+            path: name.to_string(),
+            is_declared: false,
+            arguments,
+        }
+    }
+
+    fn argument(&self, at: usize) -> Type {
+        match self {
+            Type::Named { arguments, .. } => arguments.get(at).cloned().unwrap_or(Type::Unknown),
+            _ => Type::Unknown,
+        }
+    }
+
+    fn or(self, other: impl FnOnce() -> Type) -> Type {
+        match self {
+            Type::Unknown => other(),
+            known => known,
+        }
+    }
+
+    /// What it is without the pointers to it.
+    fn target(self) -> Type {
+        match self {
+            Type::Pointer(inner) => inner.target(),
+            other => other,
+        }
+    }
+}
+
+/// Where a type or a value is written.
+#[derive(Clone, Copy)]
+struct Scope<'s> {
+    module: &'s str,
+    types: &'s [String],
+    /// What a member is used on, which `self` then is.
+    own: Option<&'s Type>,
+    /// The type having the member, which says what its type parameters stand for.
+    holder: Option<&'s Type>,
+}
+
+/// A type a file declares.
+struct Declared<'g> {
+    path: String,
+    module: &'g str,
+    /// Whether this only adds to it.
+    is_partial: bool,
+}
+
+/// What one language's declarations say.
+#[derive(Default)]
+pub(crate) struct Receivers<'g> {
+    facts: HashMap<&'g str, Vec<&'g Fact>>,
+    types: HashMap<&'g str, Vec<Declared<'g>>>,
+    steps: Cell<usize>,
+}
+
+impl<'g> Receivers<'g> {
+    pub(crate) fn add_fact(&mut self, name: &'g str, fact: &'g Fact) {
+        self.facts.entry(name).or_default().push(fact);
+    }
+
+    /// `path` is that of the type without its file, and `is_partial` whether this only adds to
+    /// it.
+    pub(crate) fn add_type(
+        &mut self,
+        path: String,
+        name: &'g str,
+        module: &'g str,
+        is_partial: bool,
+    ) {
+        self.types.entry(name).or_default().push(Declared {
+            path,
+            module,
+            is_partial,
+        });
+    }
+
+    /// The type of `value`, written in a file with this module path, inside `types`.
+    pub(crate) fn follow(&self, value: &Value, module: &str, types: &[String]) -> Type {
+        self.steps.set(0);
+        let scope = Scope {
+            module,
+            types,
+            own: None,
+            holder: None,
+        };
+        self.value(value, scope, 0)
+    }
+
+    /// Whether some declaration gives the type at `path`, or one it extends, a member of this
+    /// name.
+    pub(crate) fn has_member(&self, path: &str, name: &str) -> bool {
+        self.steps.set(0);
+        let of = Type::Named {
+            path: path.to_string(),
+            is_declared: true,
+            arguments: Vec::new(),
+        };
+        !self.members(&of, name).is_empty()
+    }
+
+    /// Whether the type at `path` extends one from outside the project, whose members aren't
+    /// known.
+    pub(crate) fn extends_outside(&self, path: &str) -> bool {
+        self.steps.set(0);
+        let of = Type::Named {
+            path: path.to_string(),
+            is_declared: true,
+            arguments: Vec::new(),
+        };
+        let extended = self.with_extended(&of);
+        extended.iter().any(|t| {
+            !matches!(
+                t,
+                Type::Named {
+                    is_declared: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn is_spent(&self, depth: usize) -> bool {
+        self.steps.set(self.steps.get() + 1);
+        depth > MAX_DEPTH || self.steps.get() > MAX_STEPS
+    }
+
+    fn value(&self, value: &Value, scope: Scope, depth: usize) -> Type {
+        if self.is_spent(depth) {
+            return Type::Unknown;
+        }
+        let depth = depth + 1;
+        match value {
+            Value::Unknown => Type::Unknown,
+            Value::Of(written) => self.written(written, scope, depth),
+            Value::Type(written) => itself(self.written(written, scope, depth)),
+            Value::Own => self.own(scope),
+            Value::Base => {
+                let own = self.own(scope);
+                let mut extended = self.with_extended(&own).into_iter().skip(1);
+                extended.next().unwrap_or(Type::Unknown)
+            }
+            Value::Name(name) => self.name(name, None, scope, depth),
+            Value::Member(of, name) => {
+                let of = self.value(of, scope, depth);
+                self.member(&of, name, None, depth)
+            }
+            Value::Call(callee, given) => self.call(callee, given, scope, depth),
+            Value::Index(of, given) => {
+                let of = self.value(of, scope, depth);
+                self.index(&of, given, depth)
+            }
+            Value::Target(of) => {
+                let of = self.value(of, scope, depth);
+                self.target(of, "operator*", depth)
+            }
+            Value::Pointed(of) => {
+                let mut of = self.value(of, scope, depth);
+                // An `->` goes on until it finds a pointer.
+                for _ in 0..4 {
+                    let next = self.target(of.clone(), "operator->", depth);
+                    let is_pointer = matches!(of, Type::Pointer(_));
+                    if next == of {
+                        break;
+                    }
+                    of = next;
+                    if is_pointer {
+                        break;
+                    }
+                }
+                of
+            }
+            Value::Pointer(of) => match self.value(of, scope, depth) {
+                Type::Unknown => Type::Unknown,
+                of => Type::Pointer(Box::new(of)),
+            },
+            Value::Element(of) => {
+                let of = self.value(of, scope, depth);
+                self.element(&of, depth)
+            }
+            Value::Part(of, at) => {
+                let of = self.value(of, scope, depth);
+                part(&of, *at)
+            }
+            Value::Payload(of, case, at) => {
+                let of = self.value(of, scope, depth).target();
+                let cases = self.members(&of, case);
+                let types = cases.iter().filter_map(|(fact, holder)| {
+                    let Says::Gives(takes, _) = &fact.says else {
+                        return None;
+                    };
+                    let scope = Scope {
+                        module: &fact.module,
+                        types: &fact.types,
+                        own: Some(&of),
+                        holder: Some(holder),
+                    };
+                    let (_, written) = takes.get(*at)?;
+                    Some(self.written(written, scope, depth))
+                });
+                Type::one_of(types)
+            }
+            Value::List(first) => {
+                let first = self.value(first, scope, depth);
+                Type::outside("Array", vec![first])
+            }
+            Value::Either(first, second) => self
+                .value(first, scope, depth)
+                .or(|| self.value(second, scope, depth)),
+            Value::Given {
+                to,
+                given,
+                argument,
+                parameter,
+                count,
+            } => {
+                let wanted = self.wanted(to, given, *argument, scope, depth);
+                if let Type::Function(takes, _) = &wanted {
+                    return match &takes[..] {
+                        // A closure can name the parts of the one tuple it is given.
+                        [one @ Type::Tuple(_)] if *count > 1 => part(one, *parameter),
+                        _ => takes.get(*parameter).cloned().unwrap_or(Type::Unknown),
+                    };
+                }
+                let Value::Member(of, name) = &**to else {
+                    return Type::Unknown;
+                };
+                let of = self.value(of, scope, depth);
+                self.handed_on(&of, name, *parameter, *count, depth)
+            }
+            Value::Wanted {
+                to,
+                given,
+                argument,
+            } => self.wanted(to, given, *argument, scope, depth),
+        }
+    }
+
+    fn own(&self, scope: Scope) -> Type {
+        if let Some(own) = scope.own {
+            return own.clone();
+        }
+        let Some(nearest) = scope.types.first() else {
+            return Type::Unknown;
+        };
+        self.declared_at(nearest, scope.module)
+            .unwrap_or_else(|| Type::outside(nearest, Vec::new()))
+    }
+
+    /// The type declared at `path`, preferably in the file itself.
+    fn declared_at(&self, path: &str, module: &str) -> Option<Type> {
+        let all = self.types.get(last_segment(path))?;
+        let found: Vec<&Declared> = all.iter().filter(|t| is_at(&t.path, path)).collect();
+        self.one_of(found, path, module)
+    }
+
+    /// The one that is meant when types share a name. When that can't be told, their common
+    /// path stands for all of them.
+    fn one_of(&self, found: Vec<&Declared>, path: &str, module: &str) -> Option<Type> {
+        let is_declared = found.iter().any(|t| !t.is_partial);
+        let near: Vec<&Declared> = found
+            .iter()
+            .copied()
+            .filter(|t| t.module == module)
+            .collect();
+        let found = if near.is_empty() { found } else { near };
+        let first = found.first()?;
+        let is_one = found.iter().all(|t| t.path == first.path);
+        Some(Type::Named {
+            path: if is_one { &first.path } else { path }.to_string(),
+            is_declared,
+            arguments: Vec::new(),
+        })
+    }
+
+    fn written(&self, written: &Written, scope: Scope, depth: usize) -> Type {
+        if self.is_spent(depth) {
+            return Type::Unknown;
+        }
+        let depth = depth + 1;
+        let each = |all: &[Written]| -> Vec<Type> {
+            all.iter().map(|w| self.written(w, scope, depth)).collect()
+        };
+        match written {
+            Written::Unknown => Type::Unknown,
+            Written::Named(name, arguments) => {
+                let arguments = each(arguments);
+                match self.type_named(name, scope, depth) {
+                    Some(Type::Named {
+                        path,
+                        is_declared,
+                        arguments: own,
+                    }) => Type::Named {
+                        path,
+                        is_declared,
+                        arguments: if own.is_empty() { arguments } else { own },
+                    },
+                    Some(other) => other,
+                    None => Type::outside(name.strip_prefix("std::").unwrap_or(name), arguments),
+                }
+            }
+            Written::Tuple(parts) => Type::Tuple(
+                parts
+                    .iter()
+                    .map(|(label, w)| (label.clone(), self.written(w, scope, depth)))
+                    .collect(),
+            ),
+            Written::Function(takes, gives) => {
+                Type::Function(each(takes), Box::new(self.written(gives, scope, depth)))
+            }
+            Written::Pointer(of) => match self.written(of, scope, depth) {
+                Type::Unknown => Type::Unknown,
+                of => Type::Pointer(Box::new(of)),
+            },
+            Written::All(all) => Type::All(each(all)),
+        }
+    }
+
+    /// The type `name` means in `scope`, or `None` when it isn't one of the project's.
+    fn type_named(&self, name: &str, scope: Scope, depth: usize) -> Option<Type> {
+        if self.is_spent(depth) {
+            return None;
+        }
+        if name == "Self" {
+            return Some(self.own(scope));
+        }
+        if name.starts_with("std::") {
+            return None;
+        }
+        let (first, rest) = match name.split_once("::") {
+            Some((first, rest)) => (first, Some(rest)),
+            None => (name, None),
+        };
+        if rest.is_none() {
+            if let Some(found) = self.type_parameter(name, scope, depth) {
+                return Some(found);
+            }
+        }
+        // A type is in sight in the types around it, and in those extending them.
+        for around in scope.types {
+            let around = Type::Named {
+                path: around.clone(),
+                is_declared: true,
+                arguments: Vec::new(),
+            };
+            if let Some(found) = self.inner_type(&around, first, depth) {
+                return match rest {
+                    Some(rest) => self.inner_path(found, rest, depth),
+                    None => Some(found),
+                };
+            }
+        }
+        if let (Some(rest), Some(found)) = (rest, self.free_type(first, scope, depth)) {
+            if let Some(found) = self.inner_path(found, rest, depth) {
+                return Some(found);
+            }
+        }
+        self.free_type(name, scope, depth)
+    }
+
+    /// What a type parameter of a type around stands for.
+    fn type_parameter(&self, name: &str, scope: Scope, depth: usize) -> Option<Type> {
+        let holder = scope.holder.and_then(|holder| match holder {
+            Type::Named {
+                path, arguments, ..
+            } => Some((path.as_str(), arguments.as_slice())),
+            _ => None,
+        });
+        let around = scope.types.iter().map(|path| (path.as_str(), &[][..]));
+        for (path, arguments) in holder.into_iter().chain(around) {
+            // An extension of the library's own type can name what that is made of.
+            let at = match (path, name) {
+                ("Array" | "ArraySlice" | "Set", "Element") | ("Dictionary", "Key") => Some(0),
+                ("Optional", "Wrapped") => Some(0),
+                ("Dictionary", "Value") => Some(1),
+                (_, "Element" | "Wrapped") if !self.is_whole(path) => Some(usize::MAX),
+                _ => None,
+            };
+            if let Some(at) = at {
+                return Some(arguments.get(at).cloned().unwrap_or(Type::Unknown));
+            }
+            for fact in self.facts_of(path) {
+                let Says::Extends(parameters, _) = &fact.says else {
+                    continue;
+                };
+                let Some(at) = parameters.iter().position(|(own, _)| own == name) else {
+                    continue;
+                };
+                let known = arguments.get(at).filter(|t| **t != Type::Unknown);
+                return Some(known.cloned().unwrap_or_else(|| {
+                    let scope = Scope {
+                        module: &fact.module,
+                        types: fact.types.get(1..).unwrap_or_default(),
+                        own: None,
+                        holder: None,
+                    };
+                    self.written(&parameters[at].1, scope, depth + 1)
+                }));
+            }
+        }
+        None
+    }
+
+    fn inner_path(&self, of: Type, path: &str, depth: usize) -> Option<Type> {
+        path.split("::")
+            .try_fold(of, |of, name| self.inner_type(&of, name, depth))
+    }
+
+    /// The type `name` declared inside `of`, or inside one it extends.
+    fn inner_type(&self, of: &Type, name: &str, depth: usize) -> Option<Type> {
+        if self.is_spent(depth) || !(self.types.contains_key(name) || self.facts.contains_key(name))
+        {
+            return None;
+        }
+        for of in self.with_extended(of) {
+            let Type::Named { path, .. } = &of else {
+                continue;
+            };
+            let inner = format!("{path}::{name}");
+            if let Some(found) = self.declared_at(&inner, "") {
+                return Some(found);
+            }
+            for fact in self.facts.get(name).into_iter().flatten() {
+                let Says::Means(written) = &fact.says else {
+                    continue;
+                };
+                let is_own = fact.types.first().is_some_and(|own| is_same(own, path));
+                if is_own {
+                    let scope = Scope {
+                        module: &fact.module,
+                        types: &fact.types,
+                        own: None,
+                        holder: Some(&of),
+                    };
+                    return Some(self.written(written, scope, depth + 1));
+                }
+            }
+        }
+        None
+    }
+
+    /// A type that isn't found through the types around: `Cart`, `shop::Cart`.
+    fn free_type(&self, name: &str, scope: Scope, depth: usize) -> Option<Type> {
+        let short = last_segment(name);
+        let all = self.types.get(short).into_iter().flatten();
+        let found: Vec<&Declared> = all.filter(|t| is_at(&t.path, name)).collect();
+        let is_inner = |t: &Declared| {
+            let outer = t.path.rsplit_once("::").map(|(outer, _)| outer);
+            outer.is_some_and(|outer| self.is_type(outer))
+        };
+        let free: Vec<&Declared> = found.iter().copied().filter(|t| !is_inner(t)).collect();
+        if !free.is_empty() {
+            return self.one_of(free, name, scope.module);
+        }
+        let meanings = self.facts.get(short).into_iter().flatten().filter_map(|f| {
+            let Says::Means(written) = &f.says else {
+                return None;
+            };
+            let is_free = f.types.first().is_none_or(|own| !self.is_type(own));
+            is_free.then_some((f, written))
+        });
+        let mut meanings: Vec<(&&Fact, &Written)> = meanings.collect();
+        if meanings.iter().any(|(fact, _)| fact.module == scope.module) {
+            meanings.retain(|(fact, _)| fact.module == scope.module);
+        }
+        if !meanings.is_empty() {
+            let types: Vec<Type> = meanings
+                .into_iter()
+                .map(|(fact, written)| {
+                    let scope = Scope {
+                        module: &fact.module,
+                        types: &fact.types,
+                        own: None,
+                        holder: None,
+                    };
+                    self.written(written, scope, depth + 1)
+                })
+                .collect();
+            return Some(match types.contains(&Type::Unknown) {
+                true => Type::Unknown,
+                false => Type::one_of(types),
+            });
+        }
+        self.one_of(found, name, scope.module)
+    }
+
+    /// Whether the project declares the type at `path` and doesn't only add to it.
+    fn is_whole(&self, path: &str) -> bool {
+        let named = self.types.get(last_segment(path)).into_iter().flatten();
+        named
+            .filter(|t| is_same(&t.path, path))
+            .any(|t| !t.is_partial)
+    }
+
+    fn is_type(&self, path: &str) -> bool {
+        let named = self.types.get(last_segment(path));
+        named.is_some_and(|all| all.iter().any(|t| is_same(&t.path, path)))
+    }
+
+    /// What is said about the type at `path` and not about its members.
+    fn facts_of(&self, path: &str) -> Vec<&'g Fact> {
+        let named = self.facts.get(last_segment(path)).into_iter().flatten();
+        let own = named.filter(|f| matches!(f.says, Says::Extends(..)) && is_of(f, path));
+        own.copied().collect()
+    }
+
+    /// A type, and then every type it extends.
+    fn with_extended(&self, of: &Type) -> Vec<Type> {
+        let mut found = vec![of.clone()];
+        let mut seen = HashSet::new();
+        let mut next = 0;
+        while let Some(of) = found.get(next).cloned() {
+            next += 1;
+            let Type::Named { path, .. } = &of else {
+                continue;
+            };
+            if !seen.insert(path.clone()) || next > MAX_DEPTH {
+                continue;
+            }
+            for fact in self.facts_of(path) {
+                let Says::Extends(_, extended) = &fact.says else {
+                    continue;
+                };
+                let scope = Scope {
+                    module: &fact.module,
+                    types: fact.types.get(1..).unwrap_or_default(),
+                    own: None,
+                    holder: Some(&of),
+                };
+                let own_name = last_segment(path);
+                for written in extended {
+                    // `struct Row : base::Row` isn't its own base.
+                    let is_own = matches!(written, Written::Named(n, _) if n == own_name);
+                    if !is_own {
+                        found.push(self.written(written, scope, MAX_DEPTH / 2));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// What is said about the members `name` of `of`, or of the nearest type it extends that
+    /// has any, with that type.
+    fn members(&self, of: &Type, name: &str) -> Vec<(&'g Fact, Type)> {
+        let Some(all) = self.facts.get(name) else {
+            return Vec::new();
+        };
+        let members: Vec<&Fact> = all
+            .iter()
+            .copied()
+            .filter(|f| matches!(f.says, Says::Holds(_) | Says::Gives(..)))
+            .collect();
+        if members.is_empty() {
+            return Vec::new();
+        }
+        for of in self.with_extended(of) {
+            let Type::Named { path, .. } = &of else {
+                continue;
+            };
+            let found = members.iter().filter(|f| is_of(f, path));
+            let found: Vec<_> = found.map(|f| (*f, of.clone())).collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        Vec::new()
+    }
+
+    /// What `name` is on something of the type `of`, or what calling it with `given` gives.
+    fn member(&self, of: &Type, name: &str, given: Option<&[Given]>, depth: usize) -> Type {
+        if self.is_spent(depth) {
+            return Type::Unknown;
+        }
+        match of {
+            Type::OneOf(_) => of.then(|of| self.member(of, name, given, depth)),
+            Type::Unknown | Type::Function(..) => Type::Unknown,
+            Type::Pointer(of) => self.member(of, name, given, depth),
+            Type::All(all) => all.iter().fold(Type::Unknown, |found, of| {
+                found.or(|| self.member(of, name, given, depth))
+            }),
+            Type::Tuple(parts) => {
+                let at = parts.iter().position(|(label, _)| label == name);
+                let at = at.or_else(|| match name {
+                    "first" => Some(0),
+                    "second" => Some(1),
+                    _ => name.parse().ok(),
+                });
+                at.map_or(Type::Unknown, |at| part(of, at))
+            }
+            Type::Itself(inner) => {
+                if name == "init" {
+                    return (**inner).clone();
+                }
+                if name == "self" {
+                    return of.clone();
+                }
+                let found = self.member_of(inner, name, given, depth);
+                found.or(|| match self.inner_type(inner, name, depth) {
+                    Some(found) if given.is_some() => found,
+                    Some(found) => itself(found),
+                    None => Type::Unknown,
+                })
+            }
+            Type::Named { .. } if name == "self" => of.clone(),
+            Type::Named { .. } => self
+                .member_of(of, name, given, depth)
+                .or(|| self.library(of, name, given, depth)),
+        }
+    }
+
+    fn member_of(&self, of: &Type, name: &str, given: Option<&[Given]>, depth: usize) -> Type {
+        let members = self.members(of, name);
+        let found = members.iter().map(|(fact, holder)| {
+            let scope = Scope {
+                module: &fact.module,
+                types: &fact.types,
+                own: Some(of),
+                holder: Some(holder),
+            };
+            (*fact, scope)
+        });
+        self.of_facts(found.collect(), given, depth)
+    }
+
+    /// What those that are meant hold, or give for `given`, if they agree.
+    fn of_facts(
+        &self,
+        found: Vec<(&'g Fact, Scope)>,
+        given: Option<&[Given]>,
+        depth: usize,
+    ) -> Type {
+        let mut types = Vec::new();
+        for (fact, scope) in &found {
+            match (&fact.says, given) {
+                (Says::Holds(value), None) => types.push(self.value(value, *scope, depth + 1)),
+                (Says::Holds(value), Some(_)) => {
+                    if let Type::Function(_, gives) = self.value(value, *scope, depth + 1) {
+                        types.push(*gives);
+                    }
+                }
+                (Says::Gives(takes, value), Some(given)) if places(takes, given).is_some() => {
+                    types.push(self.value(value, *scope, depth + 1));
+                }
+                _ => {}
+            }
+        }
+        Type::one_of(types)
+    }
+
+    /// The free functions and variables called `name`, those of the file itself first.
+    fn free(&self, name: &str, module: &str) -> Vec<(&'g Fact, Scope<'g>)> {
+        let all = self.facts.get(last_segment(name)).into_iter().flatten();
+        let free: Vec<&Fact> = all
+            .copied()
+            .filter(|f| matches!(f.says, Says::Holds(_) | Says::Gives(..)))
+            .filter(|f| f.types.first().is_none_or(|own| !self.is_type(own)))
+            .collect();
+        let near = free.iter().any(|f| f.module == module);
+        free.into_iter()
+            .filter(|f| !near || f.module == module)
+            .map(|f| {
+                let scope = Scope {
+                    module: &f.module,
+                    types: &f.types,
+                    own: None,
+                    holder: None,
+                };
+                (f, scope)
+            })
+            .collect()
+    }
+
+    /// What a name with nothing in front of it, or only types and namespaces, stands for.
+    fn name(&self, name: &str, given: Option<&[Given]>, scope: Scope, depth: usize) -> Type {
+        if self.is_spent(depth) {
+            return Type::Unknown;
+        }
+        if let Some((outer, last)) = name.rsplit_once("::") {
+            if let Some(outer) = self.type_named(outer, scope, depth) {
+                return self.member(&itself(outer), last, given, depth);
+            }
+        } else {
+            for (at, around) in scope.types.iter().enumerate() {
+                let own = match scope.own.filter(|_| at == 0) {
+                    Some(own) => own.clone(),
+                    None => Type::Named {
+                        path: around.clone(),
+                        is_declared: true,
+                        arguments: Vec::new(),
+                    },
+                };
+                if !self.members(&own, name).is_empty() {
+                    return self.member(&own, name, given, depth);
+                }
+            }
+        }
+        // A function can have the name of a type.
+        let free = self.of_facts(self.free(name, scope.module), given, depth);
+        Type::one_of([
+            free,
+            match self.type_named(name, scope, depth) {
+                Some(found) if given.is_some() => found,
+                Some(found) => itself(found),
+                None => Type::Unknown,
+            },
+        ])
+    }
+
+    fn call(&self, callee: &Value, given: &[Given], scope: Scope, depth: usize) -> Type {
+        match callee {
+            Value::Name(name) => self.name(name, Some(given), scope, depth),
+            Value::Member(of, name) => {
+                let of = self.value(of, scope, depth);
+                self.member(&of, name, Some(given), depth)
+            }
+            _ => match self.value(callee, scope, depth) {
+                Type::Itself(made) => *made,
+                Type::Function(_, gives) => *gives,
+                of @ Type::Named { .. } => self.member_of(&of, "operator()", Some(given), depth),
+                _ => Type::Unknown,
+            },
+        }
+    }
+
+    /// The type of the parameter that argument number `argument` is for.
+    fn wanted(
+        &self,
+        to: &Value,
+        given: &[Given],
+        argument: usize,
+        scope: Scope,
+        depth: usize,
+    ) -> Type {
+        let mut own = None;
+        let members = match to {
+            Value::Member(of, name) => {
+                let of = match self.value(of, scope, depth) {
+                    Type::Itself(of) => *of,
+                    of => of.target(),
+                };
+                if name == "init" {
+                    return self.wanted_by_constructor(&of, given, argument, depth);
+                }
+                let members = self.members(&of, name);
+                own = Some(of);
+                members
+            }
+            Value::Name(name) => {
+                let around = scope.types.iter().map(|around| Type::Named {
+                    path: around.clone(),
+                    is_declared: true,
+                    arguments: Vec::new(),
+                });
+                let mut around = around.map(|around| self.members(&around, name));
+                match around.find(|members| !members.is_empty()) {
+                    Some(members) => members,
+                    None => {
+                        let free = self.free(name, scope.module);
+                        if !free.is_empty() {
+                            return self.parameter(&free, given, argument, depth);
+                        }
+                        let made = self.type_named(name, scope, depth);
+                        return made.map_or(Type::Unknown, |made| {
+                            self.wanted_by_constructor(&made, given, argument, depth)
+                        });
+                    }
+                }
+            }
+            Value::Type(written) => {
+                let made = self.written(written, scope, depth);
+                return self.wanted_by_constructor(&made, given, argument, depth);
+            }
+            _ => return Type::Unknown,
+        };
+        let found = members.iter().map(|(fact, holder)| {
+            let scope = Scope {
+                module: &fact.module,
+                types: &fact.types,
+                own: own.as_ref(),
+                holder: Some(holder),
+            };
+            (*fact, scope)
+        });
+        self.parameter(&found.collect::<Vec<_>>(), given, argument, depth)
+    }
+
+    fn wanted_by_constructor(
+        &self,
+        made: &Type,
+        given: &[Given],
+        argument: usize,
+        depth: usize,
+    ) -> Type {
+        let members = self.members(made, "init");
+        let found: Vec<(&Fact, Scope)> = members
+            .iter()
+            .map(|(fact, holder)| {
+                let scope = Scope {
+                    module: &fact.module,
+                    types: &fact.types,
+                    own: Some(made),
+                    holder: Some(holder),
+                };
+                (*fact, scope)
+            })
+            .collect();
+        self.parameter(&found, given, argument, depth)
+    }
+
+    /// The type of the parameter that every function fitting the call has for the argument.
+    fn parameter(
+        &self,
+        found: &[(&Fact, Scope)],
+        given: &[Given],
+        argument: usize,
+        depth: usize,
+    ) -> Type {
+        let mut types: Vec<Type> = Vec::new();
+        for (fact, scope) in found {
+            let Says::Gives(takes, _) = &fact.says else {
+                continue;
+            };
+            let at = places(takes, given).and_then(|places| places.get(argument).copied());
+            let Some((_, written)) = at.and_then(|at| takes.get(at)) else {
+                continue;
+            };
+            types.push(self.written(written, *scope, depth + 1));
+        }
+        Type::one_of(types)
+    }
+
+    fn index(&self, of: &Type, given: &[Given], depth: usize) -> Type {
+        match of {
+            Type::OneOf(_) => of.then(|of| self.index(of, given, depth)),
+            Type::Pointer(of) => (**of).clone(),
+            Type::Named {
+                path, is_declared, ..
+            } => {
+                let own = self
+                    .member_of(of, "subscript", Some(given), depth)
+                    .or(|| self.member_of(of, "operator[]", Some(given), depth));
+                if *is_declared && own != Type::Unknown {
+                    return own;
+                }
+                let element = match is_map(path) {
+                    true => of.argument(1),
+                    false => self.element(of, depth),
+                };
+                Type::one_of([own, element])
+            }
+            _ => Type::Unknown,
+        }
+    }
+
+    /// What a pointer, or something that acts like one, points to.
+    fn target(&self, of: Type, operator: &str, depth: usize) -> Type {
+        match &of {
+            Type::OneOf(_) => of.then(|of| self.target(of.clone(), operator, depth)),
+            Type::Pointer(inner) => (**inner).clone(),
+            Type::Named {
+                path, is_declared, ..
+            } => {
+                let found = self.member_of(&of, operator, Some(&[]), depth);
+                if found != Type::Unknown {
+                    return found;
+                }
+                match path.as_str() {
+                    _ if *is_declared => of,
+                    "unique_ptr" | "shared_ptr" | "optional" | "iterator" | "auto_ptr" => {
+                        of.argument(0)
+                    }
+                    _ => of,
+                }
+            }
+            _ => of,
+        }
+    }
+
+    /// What going through it gives.
+    fn element(&self, of: &Type, depth: usize) -> Type {
+        if self.is_spent(depth) {
+            return Type::Unknown;
+        }
+        match of {
+            Type::OneOf(_) => of.then(|of| self.element(of, depth)),
+            Type::Pointer(of) => (**of).clone(),
+            Type::Named {
+                path,
+                is_declared,
+                arguments,
+            } => {
+                if let Some(found) = self.inner_type(of, "Element", depth) {
+                    if found != Type::Unknown {
+                        return found;
+                    }
+                }
+                let begin = self.member_of(of, "begin", Some(&[]), depth);
+                if begin != Type::Unknown {
+                    return self.target(begin, "operator*", depth);
+                }
+                match &arguments[..] {
+                    _ if *is_declared => Type::Unknown,
+                    [key, value, ..] if is_map(path) => pair(key.clone(), value.clone()),
+                    [element, ..] if path != "pair" => element.clone(),
+                    // Written without what it is made of.
+                    [] if matches!(path.as_str(), "Array" | "Dictionary" | "Set" | "vector") => {
+                        Type::Unknown
+                    }
+                    [] => Type::outside("", Vec::new()),
+                    _ => Type::Unknown,
+                }
+            }
+            _ => Type::Unknown,
+        }
+    }
+
+    /// What a member of a type of the language's own library is, for the ones that hand on
+    /// what the type was made with.
+    fn library(&self, of: &Type, name: &str, given: Option<&[Given]>, depth: usize) -> Type {
+        let Type::Named {
+            path,
+            is_declared: false,
+            arguments,
+        } = of
+        else {
+            return Type::Unknown;
+        };
+        let element = || self.element(of, depth);
+        let is_smart = matches!(
+            path.as_str(),
+            "unique_ptr" | "shared_ptr" | "weak_ptr" | "optional" | "atomic" | "reference_wrapper"
+        );
+        match name {
+            "first" | "second" if path == "pair" => of.argument(usize::from(name == "second")),
+            "get" | "release" if is_smart => Type::Pointer(Box::new(of.argument(0))),
+            "lock" if path == "weak_ptr" => Type::outside("shared_ptr", vec![of.argument(0)]),
+            "value" | "load" | "value_or" if is_smart => of.argument(0),
+            "keys" if is_map(path) => Type::outside("Array", vec![of.argument(0)]),
+            "values" if is_map(path) => Type::outside("Array", vec![of.argument(1)]),
+            "removeValue" | "updateValue" if is_map(path) => of.argument(1),
+            "at" if is_map(path) => of.argument(1),
+            "begin" | "end" | "cbegin" | "cend" | "rbegin" | "rend" | "find" | "lower_bound"
+            | "upper_bound" | "erase"
+                if path != "Array" && path != "Set" =>
+            {
+                Type::outside("iterator", vec![element()])
+            }
+            "first" | "last" | "randomElement" | "popFirst" | "popLast" | "removeFirst"
+            | "removeLast" | "remove" | "min" | "max" | "next" | "front" | "back" | "at"
+            | "top" => element(),
+            "data" => Type::Pointer(Box::new(element())),
+            "enumerated" => {
+                let numbered = [
+                    ("offset", Type::outside("Int", Vec::new())),
+                    ("element", element()),
+                ];
+                let numbered = numbered.map(|(label, t)| (label.to_string(), t));
+                Type::outside("Array", vec![Type::Tuple(numbered.to_vec())])
+            }
+            "sorted" | "filter" | "reversed" | "shuffled" | "dropFirst" | "dropLast" | "prefix"
+            | "suffix" | "drop"
+                if path == "Dictionary" && name != "filter" =>
+            {
+                Type::outside("Array", vec![element()])
+            }
+            "filter" | "sorted" | "reversed" | "shuffled" | "dropFirst" | "dropLast" | "prefix"
+            | "suffix" | "drop" | "lazy" | "union" | "intersection" | "subtracting"
+            | "indirect" | "makeIterator" => of.clone(),
+            // Nothing from the project is in it. A function could still be given a type to make.
+            _ if arguments.is_empty() && given.is_none_or(<[Given]>::is_empty) => {
+                Type::outside("", Vec::new())
+            }
+            _ if arguments.is_empty() && has_only_plain_members(path) && !is_mapping(name) => {
+                Type::outside("", Vec::new())
+            }
+            _ => Type::Unknown,
+        }
+    }
+
+    /// Whether it has elements, known or not.
+    fn is_sequence(&self, of: &Type) -> bool {
+        self.with_extended(of).iter().any(|t| match t {
+            Type::Named { path, .. } => matches!(
+                path.as_str(),
+                "Array"
+                    | "ArraySlice"
+                    | "Set"
+                    | "Dictionary"
+                    | "Sequence"
+                    | "Collection"
+                    | "BidirectionalCollection"
+                    | "RandomAccessCollection"
+                    | "MutableCollection"
+                    | "RangeReplaceableCollection"
+            ),
+            _ => false,
+        })
+    }
+
+    /// What a function of the language's own library gives the closure it takes.
+    fn handed_on(
+        &self,
+        of: &Type,
+        name: &str,
+        parameter: usize,
+        count: usize,
+        depth: usize,
+    ) -> Type {
+        let is_folding = name == "reduce";
+        if is_folding && parameter == 0 {
+            return Type::Unknown;
+        }
+        let element = match of {
+            Type::Named { path, .. } if is_map(path) && name.ends_with("Values") => {
+                return of.argument(1);
+            }
+            _ => self.element(of, depth),
+        };
+        match (name, element) {
+            // An optional has these as well, and is what it wraps.
+            ("map" | "flatMap", Type::Unknown) if parameter == 0 => match self.is_sequence(of) {
+                true => Type::Unknown,
+                false => of.clone(),
+            },
+            (
+                "forEach" | "map" | "flatMap" | "compactMap" | "filter" | "contains" | "allSatisfy"
+                | "first" | "last" | "firstIndex" | "lastIndex" | "removeAll" | "sorted" | "sort"
+                | "min" | "max" | "drop" | "prefix" | "partition" | "split" | "reduce" | "count",
+                element,
+            ) => match &element {
+                // Those that compare are given two elements, the others the parts of one.
+                Type::Tuple(_) if count > 1 && !is_folding && !is_comparing(name) => {
+                    part(&element, parameter)
+                }
+                _ => element,
+            },
+            _ => Type::Unknown,
+        }
+    }
+}
+
+/// Whether a function gives what the closure it takes does.
+fn is_mapping(name: &str) -> bool {
+    matches!(name, "map" | "flatMap" | "compactMap" | "reduce")
+}
+
+/// Whether nothing that is done with a value of this type gives one of the project's.
+fn has_only_plain_members(path: &str) -> bool {
+    matches!(
+        path,
+        "String" | "Substring" | "Character" | "Int" | "Double" | "Bool" | "string" | "literal"
+    )
+}
+
+fn is_comparing(name: &str) -> bool {
+    matches!(name, "sorted" | "sort" | "min" | "max")
+}
+
+fn is_map(path: &str) -> bool {
+    matches!(
+        path,
+        "Dictionary" | "map" | "unordered_map" | "multimap" | "unordered_multimap"
+    )
+}
+
+/// What a map goes through, under the names both languages have for its parts.
+fn pair(key: Type, value: Type) -> Type {
+    Type::Tuple(vec![("key".to_string(), key), ("value".to_string(), value)])
+}
+
+fn part(of: &Type, at: usize) -> Type {
+    match of {
+        Type::OneOf(_) => of.then(|of| part(of, at)),
+        Type::Tuple(parts) => parts.get(at).map_or(Type::Unknown, |(_, t)| t.clone()),
+        Type::Function(takes, _) => takes.get(at).cloned().unwrap_or(Type::Unknown),
+        Type::Named { path, .. } if path == "pair" || path == "tuple" => of.argument(at),
+        _ => Type::Unknown,
+    }
+}
+
+fn itself(of: Type) -> Type {
+    match of {
+        Type::Unknown => Type::Unknown,
+        Type::Itself(_) => of,
+        Type::OneOf(types) => Type::one_of(types.into_iter().map(itself)),
+        of => Type::Itself(Box::new(of)),
+    }
+}
+
+/// Whether a fact is one of the type at `path`.
+fn is_of(fact: &Fact, path: &str) -> bool {
+    fact.types.first().is_some_and(|own| is_same(own, path))
+}
+
+/// Which parameter each argument of a call is for, if the function can be called that way.
+fn places(takes: &[(ParameterShape, Written)], given: &[Given]) -> Option<Vec<usize>> {
+    let shapes: Vec<ParameterShape> = takes.iter().map(|(shape, _)| shape.clone()).collect();
+    let can_skip: Vec<bool> = shapes
+        .iter()
+        .map(|p| p.is_variadic || p.is_optional.unwrap_or(true))
+        .collect();
+    fit(&shapes, &can_skip, given).map(|(_, places)| places)
+}
+
+/// Whether both paths can be of one type, one of them with less in front.
+pub(crate) fn is_same(one: &str, other: &str) -> bool {
+    is_at(one, other) || is_at(other, one)
+}
+
+/// Whether `path` is, or ends with, `end`.
+fn is_at(path: &str, end: &str) -> bool {
+    path.strip_suffix(end)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}

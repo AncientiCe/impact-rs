@@ -1,11 +1,15 @@
 //! What the code of a Swift file calls, reads and hands on.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use impact_core::receivers::Value;
 use impact_core::visible::{Given, Place, Use};
 use impact_core::{EdgeKind, FileAst, NodeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
 
+use crate::values::Bindings;
 use crate::{
     child_of_kind, declared_name, first_identifier, holds_function, is_call, module_prefix,
     module_scope, named_children, supertypes, text, Declared,
@@ -52,6 +56,10 @@ pub(crate) fn extract(ast: &FileAst, outline: &[Declared]) -> Vec<RefDecl> {
         module: module_prefix(&ast.path),
         paths: outline.iter().map(|d| (d.node.id(), d)).collect(),
         found: Vec::new(),
+        stack: Vec::new(),
+        function_locals: HashMap::new(),
+        bindings: RefCell::default(),
+        values: RefCell::default(),
     };
     let module = module_scope(&ast.path);
     let around = Around {
@@ -66,22 +74,32 @@ pub(crate) fn extract(ast: &FileAst, outline: &[Declared]) -> Vec<RefDecl> {
 
 /// Where code sits.
 #[derive(Clone)]
-struct Around<'t> {
+pub(crate) struct Around<'t> {
     /// The path of the symbol it is part of.
-    symbol: &'t str,
-    /// The types around it, the nearest first.
-    types: Vec<String>,
+    pub(crate) symbol: &'t str,
+    /// The path of each type around it, the nearest first.
+    pub(crate) types: Vec<String>,
     /// What the nearest type extends.
     supertypes: Vec<&'t str>,
     /// The names of parameters and variables, and whether a call of one can only be of it.
-    locals: std::rc::Rc<HashMap<&'t str, bool>>,
+    locals: Locals<'t>,
 }
 
-struct Reader<'t> {
-    source: &'t str,
-    module: String,
+type Locals<'t> = Rc<HashMap<&'t str, bool>>;
+
+pub(crate) struct Reader<'t> {
+    pub(crate) source: &'t str,
+    pub(crate) module: String,
     paths: HashMap<usize, &'t Declared<'t>>,
-    found: Vec<RefDecl>,
+    pub(crate) found: Vec<RefDecl>,
+    /// The nodes being read, the innermost last.
+    pub(crate) stack: Vec<Node<'t>>,
+    /// The `Around::locals` of each function read so far.
+    pub(crate) function_locals: HashMap<usize, Locals<'t>>,
+    /// The `Bindings` of each block they were needed of.
+    pub(crate) bindings: RefCell<HashMap<usize, Rc<Bindings<'t>>>>,
+    /// What variables are set to, by where that stands and how far it could be followed.
+    pub(crate) values: RefCell<HashMap<(usize, usize), Value>>,
 }
 
 impl<'t> Reader<'t> {
@@ -106,13 +124,24 @@ impl<'t> Reader<'t> {
     }
 
     fn read(&mut self, node: Node<'t>, around: &Around<'t>) {
+        self.stack.push(node);
+        self.read_inside(node, around);
+        self.stack.pop();
+    }
+
+    fn read_inside(&mut self, node: Node<'t>, around: &Around<'t>) {
         let mut inner = None;
         if let Some(declared) = self.paths.get(&node.id()).copied() {
             let mut entered = around.clone();
             entered.symbol = &declared.path;
             if matches!(declared.kind, NodeKind::Type | NodeKind::Trait) {
                 let name = declared_name(node, self.source).unwrap_or_default();
-                entered.types.insert(0, name.replace('.', "::"));
+                let name = name.replace('.', "::");
+                let path = match entered.types.first() {
+                    Some(outer) => format!("{outer}::{name}"),
+                    None => name,
+                };
+                entered.types.insert(0, path);
                 entered.supertypes = supertypes(node, self.source);
                 entered.locals = Default::default();
                 for supertype in entered.supertypes.clone() {
@@ -125,14 +154,19 @@ impl<'t> Reader<'t> {
                 if declared.kind == NodeKind::Field {
                     locals.remove(declared_name(node, self.source).unwrap_or_default());
                 }
-                entered.locals = std::rc::Rc::new(locals);
+                entered.locals = Rc::new(locals);
+                self.function_locals
+                    .insert(node.id(), entered.locals.clone());
             }
             inner = Some(entered);
         }
         let around = inner.as_ref().unwrap_or(around);
+        self.note(node, around);
         match node.kind() {
             _ if is_call(node) => self.call(node, around),
             "navigation_expression" => self.member(node, around),
+            // The case of an enum: `if case .sold = state`.
+            "simple_identifier" if self.is_case(node) => {}
             "simple_identifier" => {
                 let name = text(node, self.source);
                 if !around.locals.contains_key(name) && !name.starts_with('$') {
@@ -163,11 +197,17 @@ impl<'t> Reader<'t> {
                 self.children(node, around);
             }
             "attribute" => self.attribute(node, around),
-            "prefix_expression" if is_implicit_member(node) => {
-                self.implicit_member(node, None, around);
-            }
+            _ if is_implicit(node) => self.implicit_member(node, node, None, around),
             _ => self.children(node, around),
         }
+    }
+
+    fn is_case(&self, name: Node<'t>) -> bool {
+        let around = self.stack.iter().rev().nth(1).map_or("", Node::kind);
+        matches!(
+            around,
+            "if_statement" | "guard_statement" | "while_statement"
+        ) && name.prev_sibling().is_some_and(|p| p.kind() == ".")
     }
 
     /// Whether it is a type's property that isn't indexed.
@@ -192,31 +232,26 @@ impl<'t> Reader<'t> {
 
     /// `@Setting(name: "limit") var limit = 3` makes a `Setting`, and gives it the 3 as well.
     fn attribute(&mut self, node: Node<'t>, around: &Around<'t>) {
-        let mut given = Vec::new();
-        let declaration = node.parent().and_then(|modifiers| modifiers.parent());
-        if declaration.is_some_and(|d| d.child_by_field_name("value").is_some()) {
-            given.push(Given::Argument("wrappedValue".to_string()));
+        let given = attribute_arguments(node, self.source);
+        for argument in given.iter().filter_map(|(_, argument)| *argument) {
+            self.read(argument, around);
         }
-        let mut named = None;
-        let mut label = "_";
-        for child in named_children(node) {
-            if child.kind() == "user_type" {
-                named = self.type_name(child);
-            } else if child.next_sibling().is_some_and(|c| c.kind() == ":") {
-                label = text(child, self.source);
-            } else if !text(child, self.source).is_empty() {
-                given.push(Given::Argument(label.to_string()));
-                label = "_";
-                self.read(child, around);
-            }
-        }
+        let named = child_of_kind(node, "user_type").and_then(|named| self.type_name(named));
         if let Some(named) = named {
+            let given = given.into_iter().map(|(given, _)| given).collect();
             self.construct(&named, given, around);
         }
     }
 
-    /// `.disk` and `.init(name: "x")`, members of whatever type is wanted there.
-    fn implicit_member(&mut self, node: Node<'t>, given: Option<Vec<Given>>, around: &Around<'t>) {
+    /// `.disk` and `.init(name: "x")`, members of whatever type is wanted where `whole`
+    /// stands.
+    fn implicit_member(
+        &mut self,
+        node: Node<'t>,
+        whole: Node<'t>,
+        given: Option<Vec<Given>>,
+        around: &Around<'t>,
+    ) {
         let Some(mut named) = node.child_by_field_name("target") else {
             return;
         };
@@ -228,11 +263,8 @@ impl<'t> Reader<'t> {
                 return;
             };
             if is_call(named) {
-                let mut own = Vec::new();
-                for suffix in rest {
-                    self.arguments(*suffix, &mut own);
-                }
-                given = Some(own);
+                let own = arguments(rest, self.source).into_iter();
+                given = Some(own.map(|(given, _)| given).collect());
             }
             for part in rest {
                 self.read(*part, around);
@@ -245,33 +277,12 @@ impl<'t> Reader<'t> {
             None => EdgeKind::References,
         };
         let is_labelled = given.iter().flatten().any(is_labelled);
-        let place = match self.wanted(node) {
-            Some(named) => Place::Named(named),
+        let place = match self.wanted(whole) {
             // Every type has one of these.
-            None if name == "init" && !is_labelled => return,
-            None if LIBRARY.contains(&name) => Place::Builtin,
-            None => Place::Unknown,
+            Value::Unknown if name == "init" && !is_labelled => return,
+            of => on(of, name, around),
         };
         self.refer(around, kind, name, place, given);
-    }
-
-    /// The type written next to a value: `Rule` for the `.spare` in `let rule: Rule = .spare`
-    /// and in `func apply(rule: Rule = .spare)`.
-    fn wanted(&self, value: Node<'t>) -> Option<String> {
-        let mut value = value;
-        let mut holder = value.parent()?;
-        if holder.kind() == "call_expression" {
-            (value, holder) = (holder, holder.parent()?);
-        }
-        let is_value = holder.kind() == "property_declaration"
-            && holder.child_by_field_name("value") == Some(value);
-        let of = match is_value {
-            true => child_of_kind(holder, "type_annotation")?,
-            false => value
-                .prev_named_sibling()
-                .filter(|p| p.kind() == "parameter")?,
-        };
-        self.type_name(child_of_kind(of, "user_type")?)
     }
 
     /// `cart.total`, read or handed on.
@@ -321,6 +332,8 @@ impl<'t> Reader<'t> {
     }
 
     fn place(&self, of: Node<'t>, name: &str, around: &Around<'t>) -> Place {
+        // `"a" + b.c` is parsed as `("a" + b).c`.
+        let of = really_called(of);
         match of.kind() {
             "self_expression" => Place::Own(around.types.clone()),
             "super_expression" => match around.supertypes.first() {
@@ -329,32 +342,25 @@ impl<'t> Reader<'t> {
             },
             _ => match self.type_name(of) {
                 Some(own) if own == "Self" => Place::Own(around.types.clone()),
-                Some(named) => Place::Named(named),
-                None if LIBRARY.contains(&name) => Place::Builtin,
-                None => Place::Unknown,
+                Some(named) if self.is_local_type(&named, of) => {
+                    on(self.value_here(of), name, around)
+                }
+                Some(named) => match self.type_parameter(&named) {
+                    Some(of) => on(of, name, around),
+                    None => Place::Named(named),
+                },
+                None => on(self.value_here(of), name, around),
             },
         }
     }
 
     fn call(&mut self, node: Node<'t>, around: &Around<'t>) {
-        let mut children = named_children(node);
-        // The grammar can take `Rule(help: "x") { ... }` for a call of what `Rule(help: "x")`
-        // gives.
-        while let [callee, behind @ ..] = &children[..] {
-            let is_closure = |s: &Node| child_of_kind(*s, "value_arguments").is_none();
-            if !is_call(*callee) || !behind.iter().all(is_closure) {
-                break;
-            }
-            children = [named_children(*callee), behind.to_vec()].concat();
-        }
-        let [callee, behind @ ..] = &children[..] else {
+        let Some((callee, behind)) = taken_apart(node) else {
             return;
         };
-        let mut given = Vec::new();
-        for suffix in behind {
-            self.arguments(*suffix, &mut given);
-        }
-        let callee = self.called(*callee, around);
+        let given = arguments(&behind, self.source).into_iter();
+        let given: Vec<Given> = given.map(|(given, _)| given).collect();
+        let callee = self.called(callee, around);
         match callee.kind() {
             "simple_identifier" => {
                 let name = text(callee, self.source);
@@ -371,14 +377,14 @@ impl<'t> Reader<'t> {
                 (None, Some((of, name))) => {
                     let place = self.place(of, name, around);
                     // `type(of: cart).init(...)` says nothing about the type.
-                    if name != "init" || !matches!(place, Place::Unknown | Place::Builtin) {
+                    if name != "init" || !matches!(place, Place::Unknown) {
                         self.refer(around, EdgeKind::Calls, name, place, Some(given));
                     }
                     self.receiver(of, around);
                 }
                 _ => self.read(callee, around),
             },
-            "prefix_expression" => self.implicit_member(callee, Some(given), around),
+            "prefix_expression" => self.implicit_member(callee, node, Some(given), around),
             "user_type" => {
                 if let Some(named) = self.type_name(callee) {
                     self.construct(&named, given, around);
@@ -387,7 +393,7 @@ impl<'t> Reader<'t> {
             _ => self.read(callee, around),
         }
         for suffix in behind {
-            self.read(*suffix, around);
+            self.read(suffix, around);
         }
     }
 
@@ -409,52 +415,14 @@ impl<'t> Reader<'t> {
     fn called(&mut self, callee: Node<'t>, around: &Around<'t>) -> Node<'t> {
         let mut callee = callee;
         loop {
-            let is_operation = match callee.kind() {
-                "prefix_expression" => !is_implicit_member(callee),
-                "additive_expression"
-                | "multiplicative_expression"
-                | "comparison_expression"
-                | "equality_expression"
-                | "conjunction_expression"
-                | "disjunction_expression"
-                | "bitwise_operation"
-                | "nil_coalescing_expression"
-                | "range_expression"
-                | "infix_expression"
-                | "ternary_expression"
-                | "try_expression"
-                | "await_expression" => true,
-                _ => false,
-            };
             let mut parts = named_children(callee);
-            let Some(last) = parts.pop().filter(|_| is_operation) else {
+            let Some(last) = parts.pop().filter(|_| is_operation(callee)) else {
                 return callee;
             };
             for part in parts {
                 self.read(part, around);
             }
             callee = last;
-        }
-    }
-
-    fn arguments(&self, suffix: Node<'t>, given: &mut Vec<Given>) {
-        if let Some(arguments) = child_of_kind(suffix, "value_arguments") {
-            for argument in named_children(arguments) {
-                let label = argument.child_by_field_name("name");
-                let label = label.map_or("_", |l| text(l, self.source));
-                given.push(Given::Argument(label.trim_matches('`').to_string()));
-            }
-        }
-        let mut label = None;
-        for child in named_children(suffix) {
-            match child.kind() {
-                "simple_identifier" => label = Some(text(child, self.source)),
-                "lambda_literal" => given.push(match label.take() {
-                    Some(label) => Given::Argument(label.to_string()),
-                    None => Given::Closure,
-                }),
-                _ => {}
-            }
         }
     }
 
@@ -508,6 +476,134 @@ fn is_labelled(given: &Given) -> bool {
     matches!(given, Given::Argument(label) if label != "_")
 }
 
-fn is_implicit_member(prefix: Node) -> bool {
-    prefix.child(0).is_some_and(|c| c.kind() == ".")
+/// What an attribute gives the type it makes, with where it stands. The value of the
+/// property behind it has no place in the attribute.
+pub(crate) fn attribute_arguments<'t>(
+    attribute: Node<'t>,
+    source: &str,
+) -> Vec<(Given, Option<Node<'t>>)> {
+    let mut given = Vec::new();
+    let declaration = attribute.parent().and_then(|modifiers| modifiers.parent());
+    if declaration.is_some_and(|d| d.child_by_field_name("value").is_some()) {
+        given.push((Given::Argument("wrappedValue".to_string()), None));
+    }
+    let mut label = "_";
+    for child in named_children(attribute) {
+        if child.kind() == "user_type" {
+            continue;
+        }
+        if child.next_sibling().is_some_and(|c| c.kind() == ":") {
+            label = text(child, source);
+        } else if !text(child, source).is_empty() {
+            given.push((Given::Argument(label.to_string()), Some(child)));
+            label = "_";
+        }
+    }
+    given
+}
+
+/// Whether `node` is `.spare`.
+pub(crate) fn is_implicit(node: Node) -> bool {
+    node.kind() == "prefix_expression" && node.child(0).is_some_and(|c| c.kind() == ".")
+}
+
+/// The member `name` of what `of` stands for.
+fn on(of: Value, name: &str, around: &Around) -> Place {
+    let is_builtin = LIBRARY.contains(&name);
+    match of {
+        Value::Unknown if is_builtin => Place::Builtin,
+        Value::Unknown => Place::Unknown,
+        of => Place::On {
+            of: Box::new(of),
+            types: around.types.clone(),
+            is_builtin,
+        },
+    }
+}
+
+/// What a call calls, and the parentheses and closures behind it.
+pub(crate) fn taken_apart(call: Node) -> Option<(Node, Vec<Node>)> {
+    let mut children = named_children(call);
+    // The grammar can take `Rule(help: "x") { ... }` for a call of what `Rule(help: "x")`
+    // gives.
+    while let [callee, behind @ ..] = &children[..] {
+        let is_closure = |s: &Node| child_of_kind(*s, "value_arguments").is_none();
+        // And `try load(1) { ... }` for one of what `try load(1)` gives.
+        let callee = without_try(*callee);
+        if !is_call(callee) || !behind.iter().all(is_closure) {
+            break;
+        }
+        children = [named_children(callee), behind.to_vec()].concat();
+    }
+    let (callee, behind) = children.split_first()?;
+    Some((*callee, behind.to_vec()))
+}
+
+fn without_try(node: Node) -> Node {
+    match node.child_by_field_name("expr") {
+        Some(inner) if matches!(node.kind(), "try_expression" | "await_expression") => {
+            without_try(inner)
+        }
+        _ => node,
+    }
+}
+
+/// Everything a call gives, with where it stands.
+pub(crate) fn arguments<'t>(behind: &[Node<'t>], source: &str) -> Vec<(Given, Node<'t>)> {
+    let mut found = Vec::new();
+    for suffix in behind {
+        if let Some(arguments) = child_of_kind(*suffix, "value_arguments") {
+            for argument in named_children(arguments) {
+                let label = argument.child_by_field_name("name");
+                let label = label.map_or("_", |l| text(l, source));
+                let label = label.trim_matches('`').to_string();
+                found.push((Given::Argument(label), argument));
+            }
+        }
+        let mut label = None;
+        for child in named_children(*suffix) {
+            match child.kind() {
+                "simple_identifier" => label = Some(text(child, source)),
+                "lambda_literal" => {
+                    let given = match label.take() {
+                        Some(label) => Given::Argument(label.to_string()),
+                        None => Given::Closure,
+                    };
+                    found.push((given, child));
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether the grammar can put an operation where the callee is, as it does with all of
+/// `a + b` in `a + b(1)`.
+fn is_operation(node: Node) -> bool {
+    match node.kind() {
+        "prefix_expression" => !is_implicit(node),
+        "additive_expression"
+        | "multiplicative_expression"
+        | "comparison_expression"
+        | "equality_expression"
+        | "conjunction_expression"
+        | "disjunction_expression"
+        | "bitwise_operation"
+        | "nil_coalescing_expression"
+        | "range_expression"
+        | "infix_expression"
+        | "ternary_expression"
+        | "try_expression"
+        | "await_expression" => true,
+        _ => false,
+    }
+}
+
+/// The part of a callee that is called.
+pub(crate) fn really_called(callee: Node) -> Node {
+    match named_children(callee).pop() {
+        Some(last) if is_operation(callee) => really_called(last),
+        _ => callee,
+    }
 }

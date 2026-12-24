@@ -760,31 +760,25 @@ fn kotlin_property_of_the_same_name_leaves_an_extension_its_callers() {
 #[test]
 fn swift_overloads_are_told_apart_by_their_argument_labels() {
     let project = Project::index("swift_overloads");
-    let probable = |paths: &[&str]| -> Vec<(String, String)> {
-        paths
-            .iter()
-            .map(|p| (p.to_string(), "Probable".to_string()))
-            .collect()
-    };
     let cart = "Sources::Shop::Cart::Cart";
     assert_eq!(
         project.direct(&format!("{cart}::position[(of:)]")),
-        probable(&["Checkout::open"])
+        exact(&["Checkout::open"])
     );
     // A closure behind the parentheses is given without its label.
     assert_eq!(
         project.direct(&format!("{cart}::position[(where:)]")),
-        probable(&["Checkout::reopen"])
+        exact(&["Checkout::reopen"])
     );
     // Without labels, both are meant.
     assert_eq!(
         project.direct(&format!("{cart}::position")),
-        probable(&["Checkout::open", "Checkout::reopen"])
+        exact(&["Checkout::open", "Checkout::reopen"])
     );
     // Only one takes any number of rows. The other two differ in nothing but types.
     assert_eq!(
         project.direct(&format!("{cart}::add[(_:_:)]")),
-        probable(&["Checkout::fill"])
+        exact(&["Checkout::fill"])
     );
     assert_eq!(
         project.direct(&format!("{cart}::add[(_: Row, at: Int)]")),
@@ -853,7 +847,7 @@ fn swift_reading_a_computed_property_makes_a_dependent() {
     let project = Project::index("swift_overloads");
     assert_eq!(
         project.direct("Sources::Shop::Cart::Cart::note"),
-        vec![("Checkout::sheet".to_string(), "Probable".to_string())]
+        exact(&["Checkout::sheet"])
     );
 }
 
@@ -1083,7 +1077,7 @@ fn swift_members_without_their_type_are_used() {
     let probable = |caller: &str| vec![(caller.to_string(), "Probable".to_string())];
     assert_eq!(
         project.direct("Sources::Shop::Wrapped::Rule::standard"),
-        probable("Wrapped::applyAll")
+        exact(&["Wrapped::applyAll"])
     );
     // Two of them, with an operator in between.
     for side in ["left", "right"] {
@@ -1093,10 +1087,7 @@ fn swift_members_without_their_type_are_used() {
         );
     }
     let made = project.direct("Sources::Shop::Wrapped::Rule::init[(quiet:)]");
-    assert_eq!(
-        has(&made, "Wrapped::applyAll"),
-        Some("Probable".to_string())
-    );
+    assert_eq!(has(&made, "Wrapped::applyAll"), Some("Exact".to_string()));
     // Here the type is written next to it.
     assert_eq!(
         project.direct("Sources::Shop::Wrapped::Rule::spare"),
@@ -1110,5 +1101,259 @@ fn cpp_code_behind_an_include_guard_is_read() {
     assert_eq!(
         project.direct("include::guarded::plain"),
         exact(&["guarded::guarded"])
+    );
+}
+
+/// The dependents of `symbol` found with `confidence`, by their last name.
+fn sure(project: &Project, symbol: &str, confidence: &str) -> Vec<String> {
+    let found = project.direct(symbol).into_iter();
+    let mut names: Vec<String> = found
+        .filter(|(_, c)| c == confidence)
+        .map(|(path, _)| path.rsplit("::").next().unwrap_or_default().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every type here has a `scan()`. A call went to all of them, as `heuristic`, whatever it
+/// was called on.
+#[test]
+fn swift_calls_go_to_the_type_they_are_made_on() {
+    let project = Project::index("swift_receivers");
+    let types = "Sources::Shop::Types";
+    assert_eq!(
+        sure(&project, &format!("{types}::Cart::scan"), "Exact"),
+        [
+            "byAlias",
+            "byAnnotation",
+            "byBinding",
+            "byBound",
+            "byCase",
+            "byCast",
+            "byChain",
+            "byFallback",
+            "byGeneric",
+            "byGuard",
+            "byLibraryExtension",
+            "byLocalType",
+            "byParameter",
+            "byRequirement",
+            "byResult",
+            "byStatic",
+            "byTuple",
+            "byVariable",
+            "own",
+            "state",
+        ]
+    );
+    assert_eq!(
+        sure(&project, &format!("{types}::Row::scan"), "Exact"),
+        [
+            "each",
+            "fetch",
+            "rowByClosure",
+            "rowByFirst",
+            "rowByIndex",
+            "rowByKey",
+            "rowByLoop",
+            "rowByNamedClosure",
+            "rowByNumberedLoop",
+            "rowByOwnClosure",
+            "rowByPair",
+            "rowBySubscript",
+        ]
+    );
+    let shelf = [
+        "ownProperty",
+        "shelfByField",
+        "shelfByOwnClosure",
+        "shelfByRequirement",
+        "shelfByShadow",
+        "state",
+    ];
+    assert_eq!(
+        sure(&project, &format!("{types}::Shelf::scan"), "Exact"),
+        shelf
+    );
+    // The shelf can be a deep one.
+    assert_eq!(
+        sure(&project, &format!("{types}::DeepShelf::scan"), "Probable"),
+        shelf
+    );
+    assert_eq!(
+        sure(&project, &format!("{types}::String::scan"), "Exact"),
+        ["text"]
+    );
+    // Only what nothing is known about can still be any of them.
+    assert_eq!(
+        sure(&project, &format!("{types}::Cart::scan"), "Heuristic"),
+        ["<module>", "unknown"]
+    );
+}
+
+/// What an attribute is given is wanted by the initializer of the type it makes.
+#[test]
+fn swift_members_without_their_type_are_used_in_attributes() {
+    let project = Project::index("swift_receivers");
+    let types = "Sources::Shop::Types";
+    let plain = project.direct(&format!("{types}::Mark::plain"));
+    assert_eq!(plain, exact(&["Use::Labels"]));
+    assert_eq!(project.direct(&format!("{types}::Tint::plain")), vec![]);
+    let load = project.direct(&format!("{types}::Cart::load"));
+    assert_eq!(load, exact(&["Use::fetch"]));
+    let make = project.direct(&format!("{types}::Cart::make"));
+    assert!(make.contains(&("Use::byLocalType".to_string(), "Exact".to_string())));
+}
+
+/// A stored property or a case isn't indexed, but it doesn't hide a property that is: a case
+/// can have the same name, and so can a type of another package.
+#[test]
+fn swift_properties_are_not_hidden_by_cases_of_the_same_name() {
+    let project = Project::index("swift_receivers");
+    let types = "Sources::Shop::Types";
+    let label = project.direct(&format!("{types}::Tag::label"));
+    let probable = |path: &str| vec![(path.to_string(), "Probable".to_string())];
+    assert_eq!(label, probable("Use::tagLabel"));
+    let code = project.direct(&format!("{types}::Ticket::code"));
+    assert_eq!(code, probable("Use::ticketCode"));
+    assert_eq!(project.direct(&format!("{types}::Titled::title")), vec![]);
+    // Reading `raw` isn't a use of the function `raw(upTo:)`.
+    let raw = project.direct(&format!("{types}::Tag::raw"));
+    assert_eq!(raw, exact(&["Use::tagStart"]));
+}
+
+/// Where a type can't be worked out, the members of that name are still listed.
+#[test]
+fn swift_reads_are_kept_when_the_type_is_not_known() {
+    let project = Project::index("swift_receivers");
+    let size = "Sources::Shop::Types::Cart::size";
+    assert_eq!(
+        sure(&project, size, "Exact"),
+        ["afterOperator", "besideOperator"]
+    );
+    assert_eq!(
+        sure(&project, size, "Probable"),
+        ["ofMappedFlag", "ofUnknownElements"]
+    );
+}
+
+#[test]
+fn swift_members_are_found_on_generic_parameters() {
+    let project = Project::index("swift_receivers");
+    let kind = sure(&project, "Sources::Shop::Types::Named::kind", "Exact");
+    assert_eq!(kind, ["ofConstraint", "ofParameter", "ofType"]);
+}
+
+/// Every type can have an `init()`, so without the type `.init()` says nothing.
+#[test]
+fn swift_initializers_are_not_guessed_without_type_and_labels() {
+    let project = Project::index("swift_receivers");
+    let lamp = project.direct("Sources::Shop::Types::Lamp::init");
+    assert_eq!(lamp, vec![]);
+}
+
+/// In code that can't be parsed, a name can be that of a parameter that isn't seen.
+#[test]
+fn swift_names_in_unparsed_code_are_not_followed() {
+    let project = Project::index("swift_receivers");
+    let scan = project.direct("Sources::Shop::Types::Cart::scan");
+    let mut callers = scan.iter().map(|(caller, _)| caller.as_str());
+    assert!(callers.any(|c| c.starts_with("Unread::")), "{scan:?}");
+}
+
+/// The library's own type can have a member that a protocol of the project adds, too.
+#[test]
+fn swift_members_added_to_library_types_are_not_certain() {
+    let project = Project::index("swift_receivers");
+    let end = project.direct("Sources::Shop::Types::Bounded::upperBound");
+    let of = |name: &str| {
+        let mut found = end.iter().filter(|(caller, _)| caller == name);
+        found.next().map(|(_, confidence)| confidence.as_str())
+    };
+    assert_eq!(of("Use::windowEnd"), Some("Exact"));
+    assert_eq!(of("Use::rangeEnd"), Some("Probable"));
+}
+
+#[test]
+fn swift_types_inside_others_are_told_apart() {
+    let project = Project::index("swift_receivers");
+    let types = "Sources::Shop::Types";
+    assert_eq!(
+        project.direct(&format!("{types}::Cart::Options::apply")),
+        exact(&["Options::reapply", "Use::options"])
+    );
+    assert_eq!(
+        project.direct(&format!("{types}::Shelf::Options::apply")),
+        exact(&["Use::inner"])
+    );
+}
+
+#[test]
+fn cpp_calls_go_to_the_type_they_are_made_on() {
+    let project = Project::index("cpp_receivers");
+    let types = "src::types::shop";
+    assert_eq!(
+        sure(&project, &format!("{types}::Cart::Scan"), "Exact"),
+        [
+            "ByAlias",
+            "ByAuto",
+            "ByCast",
+            "ByChain",
+            "ByCondition",
+            "ByDereference",
+            "ByHandle",
+            "ByLambda",
+            "ByLocalClass",
+            "ByMove",
+            "ByNearAlias",
+            "ByParameter",
+            "ByReference",
+            "ByResult",
+            "ByShared",
+            "ByVariable",
+        ]
+    );
+    assert_eq!(
+        sure(&project, &format!("{types}::Row::Scan"), "Exact"),
+        [
+            "RowByIndex",
+            "RowByIterator",
+            "RowByLoop",
+            "RowByMember",
+            "RowByOperator",
+            "RowByPair",
+        ]
+    );
+    let shelf = [
+        "ShelfByList",
+        "ShelfByNamedLikeType",
+        "ShelfByPointer",
+        "ShelfByShadow",
+    ];
+    assert_eq!(
+        sure(&project, &format!("{types}::Shelf::Scan"), "Exact"),
+        shelf
+    );
+    assert_eq!(
+        sure(&project, &format!("{types}::DeepShelf::Scan"), "Probable"),
+        [&["SharedAlias"], &shelf[..]].concat()
+    );
+    assert_eq!(
+        sure(&project, &format!("{types}::Cart::Scan"), "Heuristic"),
+        ["Unknown"]
+    );
+    // Two headers give the name `Picked` to different types.
+    for either in ["Cart", "Shelf"] {
+        let callers = sure(&project, &format!("{types}::{either}::Scan"), "Probable");
+        assert!(callers.contains(&"SharedAlias".to_string()), "{callers:?}");
+    }
+    let types = "include::types::shop";
+    assert_eq!(
+        project.direct(&format!("{types}::Cart::Options::Apply")),
+        exact(&["shop::OptionsOf"])
+    );
+    assert_eq!(
+        project.direct(&format!("{types}::Shelf::Options::Apply")),
+        exact(&["shop::OptionsNamed"])
     );
 }
