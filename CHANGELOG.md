@@ -18,11 +18,22 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
   of arguments are compared, with subtypes, literals, enum cases, key paths and how many
   parameters a closure has in Swift, and with constructors, `operator` conversions and numbers
   in C++. A call used to go to every overload with as many parameters and the same labels.
+- Python, TypeScript, JavaScript and Rust: the same goes for these. A method call or a field
+  goes to the type it is used on, followed through imports, annotations, inferred variables,
+  function results, closures, generics, traits, base classes and re-exports. What a type from
+  the standard library gives is known for the common ones. A call through a trait reaches the
+  functions that implement it as `probable`.
+- Python, TypeScript and Rust: fields are indexed, and `remove field User.email` reports what
+  reads, writes or sets that field.
+- On 200 functions each of six Python, TypeScript and Rust projects, this version finds 4,368
+  of 4,493 callers, and 0.14.0 finds 4,294 of 4,492. Right `exact` callers went from 2,784 to
+  3,893, and wrong callers listed as `probable` or `heuristic` from 9,122 to 1,595.
 - On 200 functions each of six Swift and C++ projects, 0.14.0 and this version both find 99%
-  of the real callers. Right `exact` callers went from 1,216 to 3,374, and wrong callers
-  listed as `probable` or `heuristic` from 7,805 to 3,549.
+  of the real callers. Right `exact` callers went from 1,272 to 3,386, and wrong callers
+  listed as `probable` or `heuristic` from 6,424 to 1,262.
 - Indexing reads files on every core and writes them down in batches: 1.0 seconds instead of
-  2.2 for the 196 files of SwiftFormat.
+  2.2 for the 196 files of SwiftFormat, 0.7 instead of 1.6 for ripgrep, 1.9 instead of 6.0
+  for Zod.
 - Swift: functions that differ only in `async`, or in a parameter that is an `async` function,
   are told apart by whether the call awaits. Their paths say it: `load[(_: Int) async]`. In
   C++ the same goes for `const`, `&` and `&&` behind the parameters (`front[() const]`), and
@@ -37,6 +48,14 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ### Fixed
 
+- Rust: functions with a body inside a trait are indexed, and uses through a crate that
+  another one passes on (`pub extern crate store_core as store;`) are found.
+- Python: names passed on in `__all__` or under a second name, and what a pytest fixture
+  gives, are followed. Calls right in a class body belong to the class.
+- TypeScript: default and namespace re-exports are followed, and so is what
+  `await import('./shop')` gives. Object literals count as the type they have to have.
+- TypeScript: files with `export type *`, `in` and `out` on type parameters, or signatures
+  without `;` no longer lose the code behind them.
 - `impact index --force` left no mark of its version, so the next run indexed everything again.
 - Swift: `self` in `extension Collection<Row>` or `extension Array where Element == Row` has
   elements of that type, so calls on them are found.

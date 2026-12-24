@@ -4,33 +4,30 @@
 
 ## Results
 
-Python, TypeScript and Rust, 200 functions per project, seed 73409, measured on Windows on 2026-12-24:
+Python, TypeScript and Rust, 200 functions per project that both versions index, seed 30977, measured on Windows on 2026-12-24:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
-| httpx | both | 97% (477/494) | 97% (426/439) | 35% (7/20) | 6% (44/775) |
-| Flask | both | 98% (489/499) | 100% (417/418) | 19% (44/235) | 4% (28/639) |
-| Hono | both | 94% (2457/2617) | 100% (2119/2123) | 32% (17/53) | 15% (323/2215) |
-| Zod | both | 96% (1526/1583) | 94% (1203/1281) | 34% (17/50) | 8% (284/3756) |
-| ripgrep | 0.13.0 | 98% (390/398) | 99% (207/210) | 89% (51/57) | 10% (132/1331) |
-| | 0.14.0 | 98% (322/328) | 96% (255/267) | 68% (26/38) | 5% (41/882) |
-| axum | 0.13.0 | 99% (729/735) | 99% (550/553) | 91% (30/33) | 8% (149/1889) |
-| | 0.14.0 | 99% (324/328) | 97% (219/225) | 92% (33/36) | 3% (72/2295) |
+| httpx | 0.14.0 | 97% (521/538) | 98% (415/422) | 85% (62/73) | 7% (44/622) |
+| | 0.15.0 | 100% (537/539) | 98% (527/536) | 12% (5/40) | 5% (4/74) |
+| Flask | 0.14.0 | 98% (499/507) | 100% (444/444) | 29% (29/100) | 5% (26/517) |
+| | 0.15.0 | 100% (507/507) | 100% (495/496) | 4% (8/210) | 10% (4/42) |
+| Hono | 0.14.0 | 95% (1140/1196) | 98% (853/868) | 79% (50/63) | 10% (167/1664) |
+| | 0.15.0 | 97% (1160/1195) | 99% (994/1007) | 38% (6/16) | 32% (78/240) |
+| Zod | 0.14.0 | 91% (1072/1178) | 99% (578/581) | 98% (256/261) | 7% (224/3229) |
+| | 0.15.0 | 93% (1100/1179) | 100% (835/838) | 98% (244/249) | 10% (7/67) |
+| ripgrep | 0.14.0 | 99% (396/402) | 99% (267/269) | 81% (48/59) | 8% (81/1033) |
+| | 0.15.0 | 99% (397/402) | 99% (396/401) | 0% (1/395) | 0% (0/18) |
+| axum | 0.14.0 | 99% (666/671) | 100% (227/228) | 85% (34/40) | 14% (405/2887) |
+| | 0.15.0 | 99% (667/671) | 99% (646/650) | 6% (13/206) | 2% (8/416) |
 
 "Callers found" counts every confidence tier. "Right" is the share of the callers listed in a tier that the language server confirms.
 
-0.13.0 and 0.14.0 index the Python and TypeScript projects the same. They index different functions in the Rust ones, so their samples differ. On all the functions there (which include the ones the changes were made on), ripgrep has the same mistakes in both versions and axum has fewer in 0.14.0:
+0.15.0 follows the types of what a method is called on, in these languages too. No caller that 0.14.0 finds in these samples is missing from it. Over the six projects it finds 4,368 of 4,493 callers instead of 4,294 of 4,492, lists 3,893 right callers as `exact` instead of 2,784, and lists 1,595 wrong ones as `probable` or `heuristic` instead of 9,122. A smaller share of its `probable` callers is right, because the clear ones are now `exact`. What is left are mostly calls through a trait or base class, listed as calls of each function that implements it, which a language server doesn't do.
 
-| Project | Version | Functions | Callers found | `exact` right | `probable` right | `heuristic` right |
-|---|---|---|---|---|---|---|
-| ripgrep | 0.13.0 | 2241 | 99% (5069/5139) | 97% (3136/3222) | 79% (379/479) | 11% (1554/14123) |
-| | 0.14.0 | 2245 | 99% (5069/5139) | 97% (3189/3275) | 79% (362/461) | 11% (1518/13891) |
-| axum | 0.13.0 | 1123 | 98% (2295/2337) | 97% (1347/1391) | 58% (135/234) | 6% (813/14740) |
-| | 0.14.0 | 1140 | 99% (2311/2340) | 99% (1357/1374) | 57% (139/246) | 5% (815/15239) |
+The changes were made on these same six projects, with other functions.
 
-Most of the wrong `exact` results in three samples are callers the language server doesn't see: 68 of Zod's 78 are in packages that import `zod` by name, which needs its npm dependencies installed, 11 of httpx's 13 call its `main`, which it imports inside a `try`, and 11 of ripgrep's 12 are Unix-only tests, measured on Windows.
-
-Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" here and below is the code released as 0.14.0:
+Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" here and in the next table is the code released as 0.14.0. Nothing in 0.15.0 is meant to change calls in Go or Kotlin:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
@@ -62,46 +59,46 @@ clikt and detekt are the projects the Kotlin changes were made on, with other fu
 
 The two versions index different functions, so their samples differ.
 
-Swift, 200 functions per project, seed 71993, measured in Docker on 2026-12-24. "Unreleased" is the code after 0.14.0, which follows the types of what a method is called on and of what it is given:
+Swift, 200 functions per project that both versions index, seed 64087, measured in Docker on 2026-12-24. 0.15.0 follows the types of what a method is called on and of what it is given:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
-| swift-argument-parser | 0.14.0 | 98% (521/529) | 95% (134/141) | 71% (232/326) | 50% (155/313) |
-| | unreleased | 98% (521/529) | 98% (423/433) | 62% (92/148) | 33% (6/18) |
-| SwiftFormat | 0.14.0 | 99% (1203/1216) | 100% (473/473) | 68% (539/788) | 68% (191/280) |
-| | unreleased | 99% (1201/1216) | 100% (1077/1077) | 75% (119/159) | 56% (5/9) |
-| Vapor | 0.14.0 | 99% (925/930) | 99% (89/90) | 72% (267/369) | 20% (569/2861) |
-| | unreleased | 100% (927/930) | 97% (866/892) | 30% (52/173) | 3% (9/268) |
+| swift-argument-parser | 0.14.0 | 99% (486/492) | 95% (121/128) | 87% (215/248) | 50% (150/301) |
+| | 0.15.0 | 100% (492/492) | 98% (415/423) | 68% (69/102) | 31% (8/26) |
+| SwiftFormat | 0.14.0 | 100% (2362/2372) | 100% (548/550) | 85% (1545/1812) | 50% (269/543) |
+| | 0.15.0 | 99% (2356/2372) | 100% (1419/1421) | 97% (926/958) | 38% (11/29) |
+| Vapor | 0.14.0 | 98% (626/640) | 100% (59/59) | 60% (228/382) | 15% (339/2321) |
+| | 0.15.0 | 100% (639/640) | 95% (564/596) | 40% (61/151) | 8% (14/182) |
 
 C++, 200 functions per project, the same seed and day:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
-| LevelDB | 0.14.0 | 100% (728/728) | 100% (357/357) | 77% (118/153) | 37% (299/812) |
-| | unreleased | 100% (728/728) | 100% (762/765) | 100% (3/3) | 33% (3/9) |
-| fmt | 0.14.0 | 93% (299/320) | 77% (134/175) | 21% (105/495) | 6% (241/3826) |
-| | unreleased | 93% (298/320) | 80% (216/270) | 18% (73/409) | 6% (182/2807) |
-| Catch2 | 0.14.0 | 98% (378/384) | 100% (29/29) | 81% (345/425) | 27% (82/300) |
-| | unreleased | 98% (378/384) | 100% (30/30) | 86% (417/486) | 30% (9/30) |
+| LevelDB | 0.14.0 | 100% (673/673) | 100% (358/359) | 91% (134/147) | 27% (211/796) |
+| | 0.15.0 | 100% (673/673) | 100% (672/675) | 100% (25/25) | 100% (6/6) |
+| fmt | 0.14.0 | 92% (309/337) | 87% (162/186) | 37% (150/404) | 6% (142/2391) |
+| | 0.15.0 | 92% (309/337) | 89% (290/326) | 16% (149/910) | 16% (13/81) |
+| Catch2 | 0.14.0 | 98% (320/328) | 96% (24/25) | 87% (329/377) | 13% (61/475) |
+| | 0.15.0 | 98% (320/328) | 96% (26/27) | 89% (386/436) | 8% (2/26) |
 
-Over the six projects, both versions find 99% of the callers (4,054 and 4,053 of 4,107). The unreleased one lists 3,374 right callers as `exact` instead of 1,216, and 3,549 wrong ones as `probable` or `heuristic` instead of 7,805. In some projects a smaller share of its `probable` callers is right, because the clear ones are now `exact`.
+Over the six projects, both versions find 99% of the callers (4,776 and 4,789 of 4,842). 0.15.0 lists 3,386 right callers as `exact` instead of 1,272, and 1,262 wrong ones as `probable` or `heuristic` instead of 6,424.
 
-`--of` samples Swift initializers or computed properties instead of functions:
+`--of` samples Swift initializers or computed properties instead of functions (seed 71993):
 
 | Project | Sampled | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|---|
 | swift-argument-parser | 200 initializers | 0.14.0 | 95% (924/974) | 97% (456/468) | 28% (467/1654) | 22% (5/23) |
-| | | unreleased | 99% (963/974) | 97% (579/597) | 26% (388/1491) | 0% (0/34) |
+| | | 0.15.0 | 99% (963/974) | 97% (579/597) | 26% (388/1491) | 0% (0/34) |
 | SwiftFormat | all 68 initializers | 0.14.0 | 100% (3335/3341) | 100% (3151/3151) | 14% (184/1302) | none |
-| | | unreleased | 100% (3336/3341) | 100% (3242/3242) | 31% (94/308) | none |
+| | | 0.15.0 | 100% (3336/3341) | 100% (3242/3242) | 31% (94/308) | none |
 | Vapor | 200 initializers | 0.14.0 | 96% (886/921) | 98% (641/655) | 80% (156/196) | 23% (93/407) |
-| | | unreleased | 99% (909/921) | 98% (861/877) | 57% (38/67) | 12% (14/114) |
+| | | 0.15.0 | 99% (909/921) | 98% (861/877) | 57% (38/67) | 12% (14/114) |
 | swift-argument-parser | 200 properties | 0.14.0 | 97% (564/579) | 98% (176/179) | 79% (151/191) | 21% (237/1108) |
-| | | unreleased | 97% (564/579) | 99% (442/447) | 45% (68/152) | 16% (54/348) |
+| | | 0.15.0 | 97% (564/579) | 99% (442/447) | 45% (68/152) | 16% (54/348) |
 | SwiftFormat | 200 properties | 0.14.0 | 97% (3017/3125) | 99% (89/90) | 99% (2257/2269) | 17% (671/4066) |
-| | | unreleased | 96% (3011/3125) | 100% (2884/2885) | 95% (88/93) | 9% (39/453) |
+| | | 0.15.0 | 96% (3011/3125) | 100% (2884/2885) | 95% (88/93) | 9% (39/453) |
 | Vapor | 200 properties | 0.14.0 | 100% (846/850) | 92% (87/95) | 46% (116/251) | 24% (643/2716) |
-| | | unreleased | 100% (846/850) | 96% (775/810) | 11% (24/222) | 10% (47/487) |
+| | | 0.15.0 | 100% (846/850) | 96% (775/810) | 11% (24/222) | 10% (47/487) |
 
 0.13.0 found between 32% and 93% of the callers of functions in these projects, measured on other samples, and didn't index Swift initializers or computed properties.
 
@@ -109,7 +106,7 @@ The Swift and C++ changes were made on these same six projects, with other funct
 
 What `impact` still gets wrong there:
 
-- An overload can't be chosen where the type of an argument isn't known, or where overloads differ in something that isn't compared, like `const`, `&&` or `async`. Then the call goes to each that can take it, as `probable`.
+- An overload can't be chosen where the type of an argument isn't known, or where overloads differ in something that isn't compared, like a parameter that is `inout`. Then the call goes to each that can take it, as `probable`.
 - Swift or C++ code that the parser can't read can lose the type around it, and the names it declares.
 - In a template, `clangd` often can't say which function a call goes to, and lists none. Many of the wrong `exact` results in fmt are such calls.
 
@@ -143,7 +140,7 @@ docker run --rm -v "$PWD:/repo:ro" -v impact-accuracy:/work -e CARGO_TARGET_DIR=
 
 `swift.Dockerfile` does it for `argument-parser swiftformat vapor`, and `cpp.Dockerfile` for `leveldb fmt catch2`. The script builds the Swift projects with their tests before measuring, and configures the C++ ones with CMake.
 
-Each other project takes up to about a minute. `--show` prints missed callers and the wrong results of each kind. `--seed` picks other functions. `--of initializers` and `--of properties` sample those of the Swift projects. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
+Each other project takes up to about a minute. `--show` prints missed callers and the wrong results of each kind. `--seed` picks other functions. `--also-in` takes a second `impact` binary and samples only what both index, to compare the two. `--of initializers` and `--of properties` sample those of the Swift projects. rust-analyzer runs the build scripts and procedural macros of the projects it loads.
 
 ## What counts
 
@@ -152,7 +149,7 @@ Each other project takes up to about a minute. `--show` prints missed callers an
 - Imports, comments and declarations of the same name (an override, an overload) are not callers.
 - Python's `__init__` is left out, because Pyright doesn't list the places that construct a class.
 - Functions written inside a `macro_rules!` are left out, because rust-analyzer lists no references to them. (0.13.0 doesn't index any.)
-- For Hono and Zod, methods that override or are overridden are left out (16 and 31 here), because the TypeScript server answers for all of them at once.
+- For Hono and Zod, methods that override or are overridden are left out (about 20 and 30 here), because the TypeScript server answers for all of them at once.
 - For Go, methods that implement an interface's method, and those of an interface something implements, are left out (between 6 and 127 per project here), because `gopls` answers for all of them at once.
 - For Kotlin, methods that override or are overridden are left out (between 119 and 125 per project here), because the Kotlin server counts a call of an override as a call of the overridden method.
 - Callers of Kotlin code in Java files are left out, because `impact` doesn't read Java.
@@ -161,6 +158,7 @@ Each other project takes up to about a minute. `--show` prints missed callers an
 - For C++, references and listed callers are left out if the server can't tell what they go to, as in a template where that depends on a type. That is 1,535 in fmt, 234 in Catch2 and 7 in LevelDB. Macros that `impact` took for functions are left out too (8 in fmt, 7 in Catch2).
 - Swift files outside the package and C++ files outside the build are left out, such as SwiftFormat's `Snapshots/` and four of LevelDB's tests. So is Vapor's OpenAPI module, which its default build leaves empty.
 - Callers in chi's `_examples/` are not checked, because `gopls` doesn't load it. Functions only built with a tag that isn't set are left out.
+- Callers in Hono's `adapters/` and `build/`, and in the packages next to Zod's own, are not checked. They import `hono` or `zod` by name, which the TypeScript server can't open without their npm dependencies.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.
 
 The language server isn't always right. rust-analyzer skips code for other platforms, so callers in ripgrep's Unix-only tests count as wrong here. `gopls`, `clangd` and `sourcekit-lsp` do the same with files or code for other platforms and build settings. The projects' npm dependencies aren't installed, which hides some references from the TypeScript server. The script also stops that server from fetching type packages by itself, because they arrived while it answered and gave Zod other results from one run to the next. All of these count against `impact`.

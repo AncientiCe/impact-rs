@@ -298,7 +298,7 @@ How often each tier is right, measured against language servers on twenty open-s
 
 ### What it can't see
 
-`impact` only sees what is written out in the source. A call made through a registry or selector (`getSelectors(state).canSchedule(...)`), or a method called on a value whose type isn't stated nearby, produces no edge or only a `heuristic` one. **An empty or short report does not prove nothing uses a symbol.** Search for the name with `grep` before you treat a change as safe. If you confirm that `impact` missed something or reported something that isn't there, please [report it](#found-a-wrong-result).
+`impact` only sees what is written out in the source. A call made through a registry or selector (`getSelectors(state).canSchedule(...)`), or a method called on a value whose type can't be worked out from the project's code, produces no edge or only a `heuristic` one. **An empty or short report does not prove nothing uses a symbol.** Search for the name with `grep` before you treat a change as safe. If you confirm that `impact` missed something or reported something that isn't there, please [report it](#found-a-wrong-result).
 
 ## 🧩 Language support
 
