@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use impact_core::{
-    ContractRef, FileAst, LanguageAdapter, MethodShape, NodeKind, ParameterShape, RefDecl,
+    ContractRef, FileAst, LanguageAdapter, MethodShape, Mode, NodeKind, ParameterShape, RefDecl,
     SymbolDecl, MODULE_SCOPE,
 };
 use tree_sitter::Node;
@@ -89,6 +89,7 @@ impl LanguageAdapter for SwiftAdapter {
                 is_partial: is_extension(declared.node),
                 is_local: is_private(declared.node, &ast.source),
                 owner: declared.owner,
+                mode: mode(declared.node),
                 takes: declared
                     .takes
                     .map(|t| t.into_iter().map(|p| p.shape).collect()),
@@ -277,12 +278,20 @@ impl<'t> Outline<'t> {
 fn tell_overloads_apart(found: &mut [Declared]) {
     let labels = |p: &Parameter| format!("{}:", p.shape.label);
     let types = |p: &Parameter| format!("{}: {}", p.shape.label, p.type_name);
-    // What each is called with, without the types and with them.
-    let taken: Vec<[Option<String>; 2]> = found
+    // What each is called with, without the types, with them, and with whether it is
+    // asynchronous.
+    let taken: Vec<[Option<String>; 3]> = found
         .iter()
-        .map(|d| [taken(d, labels, ""), taken(d, types, ", ")])
+        .map(|d| {
+            let typed = taken(d, types, ", ");
+            let whole = typed.as_ref().map(|typed| match mode(d.node) {
+                Mode::Async => format!("{typed} async"),
+                _ => typed.clone(),
+            });
+            [taken(d, labels, ""), typed, whole]
+        })
         .collect();
-    let mut signatures: HashMap<&str, Vec<&[Option<String>; 2]>> = HashMap::new();
+    let mut signatures: HashMap<&str, Vec<&[Option<String>; 3]>> = HashMap::new();
     for (declared, own) in found.iter().zip(&taken) {
         let shared = signatures.entry(&declared.path).or_default();
         // The same function can be written once for each platform.
@@ -298,8 +307,12 @@ fn tell_overloads_apart(found: &mut [Declared]) {
             if shared.len() < 2 {
                 return None;
             }
-            let alike = shared.iter().filter(|other| other[0] == own[0]).count();
-            let taken = own[usize::from(alike > 1)].as_ref()?;
+            let is_alone = |form: &usize| {
+                let same = shared.iter().filter(|other| other[*form] == own[*form]);
+                same.count() == 1
+            };
+            let form = (0..own.len()).find(is_alone).unwrap_or(own.len() - 1);
+            let taken = own[form].as_ref()?;
             Some(format!("{}[{taken}]", declared.path))
         })
         .collect();
@@ -356,6 +369,7 @@ fn parameters<'t>(function: Node<'t>, source: &'t str) -> Vec<Parameter<'t>> {
                 is_optional: Some(false),
                 is_variadic,
                 is_function: holds_function(child),
+                is_async: is_asynchronous(child, source),
             },
             name: names.last().map_or("", |name| text(*name, source)),
             of,
@@ -372,6 +386,25 @@ fn runs_code(property: Node) -> bool {
     named_children(property).into_iter().any(|child| {
         matches!(child.kind(), "computed_property" | "willset_didset_block") || contains_call(child)
     })
+}
+
+/// Whether a function's declaration says `async`, which the grammar has no name for.
+fn mode(function: Node) -> Mode {
+    let mut cursor = function.walk();
+    let is_async = function
+        .children(&mut cursor)
+        .any(|child| child.kind() == "async");
+    match is_async {
+        true => Mode::Async,
+        false => Mode::Plain,
+    }
+}
+
+/// Whether a parameter takes an asynchronous function: `(Row) async -> Void`.
+fn is_asynchronous(parameter: Node, source: &str) -> bool {
+    let written = text(parameter, source).split("->").next();
+    let words = written.unwrap_or_default().split_whitespace();
+    holds_function(parameter) && words.skip(1).any(|word| word == "async")
 }
 
 fn holds_function(node: Node) -> bool {

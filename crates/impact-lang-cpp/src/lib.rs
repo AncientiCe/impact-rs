@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use impact_core::{
-    ContractRef, FileAst, LanguageAdapter, MethodShape, NodeKind, ParameterShape, RefDecl,
+    ContractRef, FileAst, LanguageAdapter, MethodShape, Mode, NodeKind, ParameterShape, RefDecl,
     SymbolDecl, MODULE_SCOPE,
 };
 use tree_sitter::Node;
@@ -121,6 +121,7 @@ impl LanguageAdapter for CppAdapter {
                 signature: None,
                 is_partial: declared.is_partial,
                 is_local: declared.is_local,
+                mode: mode(declared.node),
                 owner: declared.owner,
                 takes: declared
                     .takes
@@ -452,6 +453,29 @@ fn tell_overloads_apart(found: &mut [Declared]) {
             Some(format!("({})", types.join(",")))
         })
         .collect();
+    // Those that take the same are told apart by what stands behind that: `begin[() const]`.
+    let mut modes: HashMap<(String, Option<String>), HashSet<Mode>> = HashMap::new();
+    for (declared, taken) in found.iter().zip(&taken) {
+        let same = (declared.path.clone(), taken.clone());
+        modes.entry(same).or_default().insert(mode(declared.node));
+    }
+    let taken: Vec<Option<String>> = found
+        .iter()
+        .zip(taken)
+        .map(|(declared, taken)| {
+            let same = (declared.path.clone(), taken);
+            let is_shared = modes.get(&same).is_some_and(|modes| modes.len() > 1);
+            let behind = match mode(declared.node) {
+                _ if !is_shared => "",
+                Mode::Const => " const",
+                Mode::Lvalue => " &",
+                Mode::ConstLvalue => " const&",
+                Mode::Rvalue => " &&",
+                Mode::Plain | Mode::Async => "",
+            };
+            Some(format!("{}{behind}", same.1?))
+        })
+        .collect();
     let mut signatures: HashMap<String, HashSet<&Option<String>>> = HashMap::new();
     for (declared, taken) in found.iter().zip(&taken) {
         let shared = signatures.entry(declared.path.clone()).or_default();
@@ -462,6 +486,23 @@ fn tell_overloads_apart(found: &mut [Declared]) {
         if let Some(taken) = taken.as_ref().filter(|_| is_shared) {
             declared.path = format!("{}[{taken}]", declared.path);
         }
+    }
+}
+
+/// What stands behind the parameters of a member function: `int size() const;`.
+fn mode(declaration: Node) -> Mode {
+    let declarator = declaration.child_by_field_name("declarator");
+    let Some(function) = declarator.and_then(function_declarator) else {
+        return Mode::Plain;
+    };
+    let is_const = child_of_kind(function, "type_qualifier").is_some();
+    let reference = child_of_kind(function, "ref_qualifier");
+    match reference.map(|r| r.end_byte() - r.start_byte()) {
+        Some(2) => Mode::Rvalue,
+        Some(_) if is_const => Mode::ConstLvalue,
+        Some(_) => Mode::Lvalue,
+        None if is_const => Mode::Const,
+        None => Mode::Plain,
     }
 }
 
@@ -496,6 +537,7 @@ fn parameters(declarator: Node, source: &str, is_whole: bool) -> Vec<Parameter> 
                 label: "_".to_string(),
                 is_optional,
                 is_variadic,
+                is_async: false,
                 is_function: false,
             },
             type_name,

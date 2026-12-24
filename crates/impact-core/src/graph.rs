@@ -23,6 +23,49 @@ pub struct MethodShape {
     /// Whether only its own file can use it: `private` in Swift, `static` outside a class in
     /// C++.
     pub is_local: bool,
+    pub mode: Mode,
+}
+
+/// What a function says about how it can be called, besides what it takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Mode {
+    #[default]
+    Plain,
+    /// Swift's `async`.
+    Async,
+    /// C++'s `const`, `&`, `const &` and `&&` behind the parameters.
+    Const,
+    Lvalue,
+    ConstLvalue,
+    Rvalue,
+}
+
+/// How a call is made, as far as that can decide between functions taking the same.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Manner {
+    #[default]
+    Unknown,
+    /// With Swift's `await`, or in a language that has it, without.
+    Awaited,
+    Unawaited,
+    /// On something C++ code can't change, that it can, or that is about to go away.
+    Constant,
+    Changeable,
+    Temporary,
+}
+
+impl Manner {
+    /// The modes that suit it, the best first.
+    pub(crate) fn wanted(self) -> &'static [Mode] {
+        match self {
+            Manner::Unknown => &[],
+            Manner::Awaited => &[Mode::Async, Mode::Plain],
+            Manner::Unawaited => &[Mode::Plain, Mode::Async],
+            Manner::Constant => &[Mode::ConstLvalue, Mode::Const],
+            Manner::Changeable => &[Mode::Lvalue, Mode::Plain, Mode::ConstLvalue, Mode::Const],
+            Manner::Temporary => &[Mode::Rvalue, Mode::Plain, Mode::ConstLvalue, Mode::Const],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,6 +78,8 @@ pub struct ParameterShape {
     pub is_variadic: bool,
     /// Whether its type says that it is a function.
     pub is_function: bool,
+    /// Whether that function is asynchronous.
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

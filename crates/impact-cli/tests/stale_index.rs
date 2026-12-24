@@ -178,3 +178,21 @@ fn cache_from_the_same_extractor_version_still_skips_unchanged_files() {
     assert_eq!(second["files_indexed"], 0);
     assert!(second["files_skipped"].as_u64().unwrap() > 0);
 }
+
+/// `--force` left no mark of the version, so the run after it did everything again.
+#[test]
+fn a_forced_index_is_reused_by_the_next_run() {
+    let cache_dir = tempfile::tempdir().unwrap();
+
+    let forced = Command::cargo_bin("impact")
+        .unwrap()
+        .args(["index", fixture_path().to_str().unwrap(), "--force"])
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    let second = index(&fixture_path(), cache_dir.path());
+
+    assert_eq!(second["files_indexed"], 0);
+}

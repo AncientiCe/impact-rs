@@ -1,5 +1,6 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -7,7 +8,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 
 use crate::adapter::{LanguageAdapter, PackageDecl};
-use crate::cache::Cache;
+use crate::cache::{Cache, IndexedFile};
 use crate::graph::{ContractKind, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -46,11 +47,8 @@ pub struct OrphanedEvent {
 /// answering "right now", not "as of the last completed run". Contracts with neither
 /// reachable (declared but never produced or consumed) are included too, as
 /// `(false, false)` — a baseline `event_diff` can still detect against.
-fn event_wiring(
-    graph: &SymbolGraph,
-    edges: &[Edge],
-) -> std::collections::HashMap<String, (bool, bool)> {
-    let mut wiring: std::collections::HashMap<String, (bool, bool)> = graph
+fn event_wiring(graph: &SymbolGraph, edges: &[Edge]) -> HashMap<String, (bool, bool)> {
+    let mut wiring: HashMap<String, (bool, bool)> = graph
         .nodes()
         .filter(|n| matches!(n.kind, NodeKind::Contract(ContractKind::Event)))
         .map(|n| (n.qualified_path.clone(), (false, false)))
@@ -80,8 +78,8 @@ fn event_wiring(
 /// An event absent from `after` entirely (its declaration itself was removed) counts as
 /// having lost both.
 fn event_diff(
-    before: &std::collections::HashMap<String, (bool, bool)>,
-    after: &std::collections::HashMap<String, (bool, bool)>,
+    before: &HashMap<String, (bool, bool)>,
+    after: &HashMap<String, (bool, bool)>,
 ) -> Vec<OrphanedEvent> {
     let mut out: Vec<OrphanedEvent> = before
         .iter()
@@ -100,6 +98,21 @@ fn event_diff(
         .collect();
     out.sort_by(|a, b| a.event.cmp(&b.event));
     out
+}
+
+/// How many files are read before what is in them is written down.
+const FILES_AT_ONCE: usize = 512;
+
+/// Adapters go down into the syntax tree function by function, and generated code can be
+/// nested deeply.
+const READER_STACK: usize = 16 * 1024 * 1024;
+
+/// A file that is to be indexed.
+struct Claimed<'a> {
+    path: PathBuf,
+    /// Its path from the project's root, with `/` on every system.
+    file: String,
+    adapter: &'a dyn LanguageAdapter,
 }
 
 /// Walks a project, routes each file to whichever registered adapter claims it, and
@@ -149,6 +162,7 @@ impl<'a> Indexer<'a> {
         // Every file this run found and claimed for an adapter, whether it was re-parsed
         // or skipped as unchanged — the set `prune_missing` diffs the cache against.
         let mut seen: HashSet<String> = HashSet::new();
+        let mut claimed: Vec<Claimed> = Vec::new();
 
         // `node_modules/` is third-party code even when nothing ignores it (an untracked
         // install, or a project that isn't a git repository at all). Indexing it buries
@@ -190,45 +204,25 @@ impl<'a> Indexer<'a> {
                 continue;
             };
 
-            let content = read_source(path)?;
-            let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-
             seen.insert(rel_str.clone());
+            claimed.push(Claimed {
+                path: path.to_path_buf(),
+                file: rel_str,
+                adapter,
+            });
+        }
 
-            if cache.file_hash(&rel_str)?.as_deref() == Some(content_hash.as_str()) {
-                stats.files_skipped += 1;
-                continue;
-            }
-
-            let ast = adapter.parse_file(rel, &content)?;
-            let decls = adapter.extract_symbols(&ast);
-            let refs = adapter.extract_references(&ast);
-            let contract_refs = adapter.extract_contract_refs(&ast);
-
-            let nodes: Vec<Node> = decls
-                .into_iter()
-                .map(|decl| Node {
-                    id: NodeId::new(&self.project_id, &decl.qualified_path, decl.kind),
-                    kind: decl.kind,
-                    qualified_path: decl.qualified_path,
-                    file: rel_str.clone(),
-                    line: decl.line,
-                    end_line: decl.end_line,
-                    language: adapter.language_id().to_string(),
-                    is_test: decl.is_test,
-                    is_generated: decl.is_generated,
-                    is_default_export: decl.is_default_export,
-                    is_abstract: decl.is_abstract,
-                    method: decl.method,
-                })
-                .collect();
-
-            stats.symbols_indexed += nodes
+        let hashes = cache.file_hashes()?;
+        for some in claimed.chunks(FILES_AT_ONCE) {
+            let read = self.read_files(some, &hashes)?;
+            stats.files_skipped += some.len() - read.len();
+            stats.files_indexed += read.len();
+            stats.symbols_indexed += read
                 .iter()
+                .flat_map(|file| &file.nodes)
                 .filter(|n| !matches!(n.kind, NodeKind::Module | NodeKind::Value))
                 .count();
-            cache.replace_file(&rel_str, &content_hash, &nodes, &refs, &contract_refs)?;
-            stats.files_indexed += 1;
+            cache.replace_files(&read)?;
         }
 
         // A file that vanished from disk has to leave the cache before the graph is
@@ -301,6 +295,86 @@ impl<'a> Indexer<'a> {
 
         stats.duration_ms = start.elapsed().as_millis();
         Ok(stats)
+    }
+
+    /// Reads those of `files` that aren't as `hashes` says, on every core there is. They come
+    /// back in the order given: where two files declare the same symbol, the last one counts.
+    fn read_files(
+        &self,
+        files: &[Claimed],
+        hashes: &HashMap<String, String>,
+    ) -> Result<Vec<IndexedFile>> {
+        let next = AtomicUsize::new(0);
+        let read_some = || -> Result<Vec<(usize, IndexedFile)>> {
+            let mut read = Vec::new();
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(claimed) = files.get(at) else {
+                    return Ok(read);
+                };
+                if let Some(file) = self.read_file(claimed, hashes)? {
+                    read.push((at, file));
+                }
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut read = std::thread::scope(|scope| -> Result<Vec<(usize, IndexedFile)>> {
+            let mut readers = Vec::new();
+            for _ in 0..threads.min(files.len()) {
+                let reader = std::thread::Builder::new().stack_size(READER_STACK);
+                readers.push(reader.spawn_scoped(scope, read_some)?);
+            }
+            let mut read = Vec::new();
+            for reader in readers {
+                match reader.join() {
+                    Ok(some) => read.extend(some?),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            Ok(read)
+        })?;
+        read.sort_unstable_by_key(|(at, _)| *at);
+        Ok(read.into_iter().map(|(_, file)| file).collect())
+    }
+
+    fn read_file(
+        &self,
+        claimed: &Claimed,
+        hashes: &HashMap<String, String>,
+    ) -> Result<Option<IndexedFile>> {
+        let Claimed {
+            path,
+            file,
+            adapter,
+        } = claimed;
+        let content = read_source(path)?;
+        let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+        if hashes.get(file) == Some(&content_hash) {
+            return Ok(None);
+        }
+        let ast = adapter.parse_file(Path::new(file), &content)?;
+        let decls = adapter.extract_symbols(&ast).into_iter();
+        let nodes = decls.map(|decl| Node {
+            id: NodeId::new(&self.project_id, &decl.qualified_path, decl.kind),
+            kind: decl.kind,
+            qualified_path: decl.qualified_path,
+            file: file.clone(),
+            line: decl.line,
+            end_line: decl.end_line,
+            language: adapter.language_id().to_string(),
+            is_test: decl.is_test,
+            is_generated: decl.is_generated,
+            is_default_export: decl.is_default_export,
+            is_abstract: decl.is_abstract,
+            method: decl.method,
+        });
+        Ok(Some(IndexedFile {
+            file: file.clone(),
+            content_hash,
+            nodes: nodes.collect(),
+            refs: adapter.extract_references(&ast),
+            contract_refs: adapter.extract_contract_refs(&ast),
+        }))
     }
 
     fn build_routes(&self) -> Result<Vec<(&'a dyn LanguageAdapter, GlobSet)>> {

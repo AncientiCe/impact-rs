@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 
 use crate::adapter::{ContractRef, ContractRole, RefDecl, RefTarget};
 use crate::graph::{ContractKind, Edge, EdgeKind, Node, SymbolGraph};
@@ -12,7 +12,7 @@ use crate::graph::{ContractKind, Edge, EdgeKind, Node, SymbolGraph};
 /// `migrate` compares this against the database's own `PRAGMA user_version` and wipes
 /// every table before recreating them on a mismatch — simpler and safer than writing a
 /// column-by-column migration for a local, fully-rebuildable index cache.
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// The build of `impact` that wrote a cache, recorded in the `meta` table. A cache is
 /// only reusable when this matches the running build: content hashes tell us whether a
@@ -24,6 +24,15 @@ const EXTRACTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Per-project SQLite-backed cache of the last-indexed graph, keyed by file content hash
 /// so unchanged files can skip re-parsing on the next index run.
+/// What the indexer reads out of one file.
+pub struct IndexedFile {
+    pub file: String,
+    pub content_hash: String,
+    pub nodes: Vec<Node>,
+    pub refs: Vec<RefDecl>,
+    pub contract_refs: Vec<ContractRef>,
+}
+
 pub struct Cache {
     conn: Connection,
 }
@@ -193,18 +202,13 @@ impl Cache {
         Ok(missing.len())
     }
 
-    pub fn file_hash(&self, file: &str) -> Result<Option<String>> {
-        self.conn
-            .query_row(
-                "SELECT content_hash FROM file_hashes WHERE file = ?1",
-                params![file],
-                |row| row.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other.into()),
-            })
+    /// The content hash of every cached file.
+    pub fn file_hashes(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file, content_hash FROM file_hashes")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Wipes every table — for a forced full re-index that shouldn't trust any previous
@@ -221,73 +225,57 @@ impl Cache {
         Ok(())
     }
 
-    /// Replaces every node, reference, and contract reference previously indexed from
-    /// `file`, and records `content_hash` as the file's current state, all in one
-    /// transaction. Edges aren't touched here — they depend on the whole project's
-    /// symbol table, not one file, so the indexer recomputes them separately via
-    /// `all_refs`/`all_contract_refs` + `replace_edges` after every file has been
-    /// (re)indexed.
-    pub fn replace_file(
-        &mut self,
-        file: &str,
-        content_hash: &str,
-        nodes: &[Node],
-        refs: &[RefDecl],
-        contract_refs: &[ContractRef],
-    ) -> Result<()> {
+    /// Replaces everything previously indexed from each of `files`, and records its content
+    /// hash as its current state, all in one transaction. Edges aren't touched here — they
+    /// depend on the whole project's symbol table, not one file, so the indexer recomputes
+    /// them separately via `all_refs`/`all_contract_refs` + `replace_edges` after every file
+    /// has been (re)indexed.
+    pub fn replace_files(&mut self, files: &[IndexedFile]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM nodes WHERE file = ?1", params![file])?;
-        for node in nodes {
-            let kind_json = serde_json::to_string(&node.kind)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO nodes (id, kind, qualified_path, file, line, end_line, language, is_test, is_generated, is_default_export, is_abstract, method)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    node.id.0,
-                    kind_json,
-                    node.qualified_path,
-                    node.file,
-                    node.line as i64,
-                    node.end_line as i64,
-                    node.language,
-                    node.is_test as i64,
-                    node.is_generated as i64,
-                    node.is_default_export as i64,
-                    node.is_abstract as i64,
-                    node.method.as_ref().map(serde_json::to_string).transpose()?,
-                ],
-            )?;
-        }
-        tx.execute("DELETE FROM refs WHERE file = ?1", params![file])?;
-        for r in refs {
-            let kind_json = serde_json::to_string(&r.kind)?;
-            let target_json = serde_json::to_string(&r.to_target)?;
-            tx.execute(
+        for indexed in files {
+            let file = &indexed.file;
+            tx.prepare_cached("DELETE FROM nodes WHERE file = ?1")?
+                .execute(params![file])?;
+            insert_nodes(&tx, &indexed.nodes)?;
+            tx.prepare_cached("DELETE FROM refs WHERE file = ?1")?
+                .execute(params![file])?;
+            let mut insert = tx.prepare_cached(
                 "INSERT INTO refs (file, from_qualified_path, to_name, kind, to_target)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
+            )?;
+            for r in &indexed.refs {
+                let kind_json = serde_json::to_string(&r.kind)?;
+                let target_json = serde_json::to_string(&r.to_target)?;
+                insert.execute(params![
                     file,
                     r.from_qualified_path,
                     r.to_name,
                     kind_json,
                     target_json
-                ],
-            )?;
-        }
-        tx.execute("DELETE FROM contract_refs WHERE file = ?1", params![file])?;
-        for cr in contract_refs {
-            let kind_json = serde_json::to_string(&cr.contract_kind)?;
-            let role_str = role_to_str(cr.role);
-            tx.execute(
+                ])?;
+            }
+            tx.prepare_cached("DELETE FROM contract_refs WHERE file = ?1")?
+                .execute(params![file])?;
+            let mut insert = tx.prepare_cached(
                 "INSERT INTO contract_refs (file, contract_kind, contract_id, symbol_name, role)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![file, kind_json, cr.contract_id, cr.symbol_name, role_str],
             )?;
+            for cr in &indexed.contract_refs {
+                let kind_json = serde_json::to_string(&cr.contract_kind)?;
+                let role = role_to_str(cr.role);
+                insert.execute(params![
+                    file,
+                    kind_json,
+                    cr.contract_id,
+                    cr.symbol_name,
+                    role
+                ])?;
+            }
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO file_hashes (file, content_hash) VALUES (?1, ?2)",
+            )?
+            .execute(params![file, indexed.content_hash])?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO file_hashes (file, content_hash) VALUES (?1, ?2)",
-            params![file, content_hash],
-        )?;
         tx.commit()?;
         Ok(())
     }
@@ -357,27 +345,7 @@ impl Cache {
     /// — rather than declared the way an event's marker-trait `impl` declares it).
     pub fn upsert_nodes(&mut self, nodes: &[Node]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        for node in nodes {
-            let kind_json = serde_json::to_string(&node.kind)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO nodes (id, kind, qualified_path, file, line, end_line, language, is_test, is_generated, is_default_export, is_abstract, method)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    node.id.0,
-                    kind_json,
-                    node.qualified_path,
-                    node.file,
-                    node.line as i64,
-                    node.end_line as i64,
-                    node.language,
-                    node.is_test as i64,
-                    node.is_generated as i64,
-                    node.is_default_export as i64,
-                    node.is_abstract as i64,
-                    node.method.as_ref().map(serde_json::to_string).transpose()?,
-                ],
-            )?;
-        }
+        insert_nodes(&tx, nodes)?;
         tx.commit()?;
         Ok(())
     }
@@ -389,14 +357,15 @@ impl Cache {
     pub fn replace_edges(&mut self, edges: &[Edge]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM edges", [])?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO edges (from_id, to_id, kind, confidence) VALUES (?1, ?2, ?3, ?4)",
+        )?;
         for edge in edges {
             let kind_json = serde_json::to_string(&edge.kind)?;
             let confidence_json = serde_json::to_string(&edge.confidence)?;
-            tx.execute(
-                "INSERT INTO edges (from_id, to_id, kind, confidence) VALUES (?1, ?2, ?3, ?4)",
-                params![edge.from.0, edge.to.0, kind_json, confidence_json],
-            )?;
+            insert.execute(params![edge.from.0, edge.to.0, kind_json, confidence_json])?;
         }
+        drop(insert);
         tx.commit()?;
         Ok(())
     }
@@ -493,6 +462,34 @@ impl Cache {
 
         Ok(graph)
     }
+}
+
+fn insert_nodes(tx: &Transaction, nodes: &[Node]) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT OR REPLACE INTO nodes (id, kind, qualified_path, file, line, end_line, language, is_test, is_generated, is_default_export, is_abstract, method)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    for node in nodes {
+        let kind_json = serde_json::to_string(&node.kind)?;
+        insert.execute(params![
+            node.id.0,
+            kind_json,
+            node.qualified_path,
+            node.file,
+            node.line as i64,
+            node.end_line as i64,
+            node.language,
+            node.is_test as i64,
+            node.is_generated as i64,
+            node.is_default_export as i64,
+            node.is_abstract as i64,
+            node.method
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        ])?;
+    }
+    Ok(())
 }
 
 fn role_to_str(role: ContractRole) -> &'static str {

@@ -20,13 +20,26 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
   in C++. A call used to go to every overload with as many parameters and the same labels.
 - On 200 functions each of six Swift and C++ projects, 0.14.0 and this version both find 99%
   of the real callers. Right `exact` callers went from 1,216 to 3,374, and wrong callers
-  listed as `probable` or `heuristic` from 7,805 to 3,549. Indexing takes longer: 3.8 seconds
-  instead of 2.2 for the 196 files of SwiftFormat.
+  listed as `probable` or `heuristic` from 7,805 to 3,549.
+- Indexing reads files on every core and writes them down in batches: 1.0 seconds instead of
+  2.2 for the 196 files of SwiftFormat.
+- Swift: functions that differ only in `async`, or in a parameter that is an `async` function,
+  are told apart by whether the call awaits. Their paths say it: `load[(_: Int) async]`. In
+  C++ the same goes for `const`, `&` and `&&` behind the parameters (`front[() const]`), and
+  a template that takes any type is preferred to an overload that has to convert.
+- C++: `shop::format()` is no longer listed as a possible call of a type's member `format`
+  when a macro opens the namespace, and a bare `printf()` is no longer a certain call of a
+  project's own function of that name.
 - Swift: `.init()` or `.init(x)` is no longer listed as a possible call of every type's
   initializer when the type can't be worked out.
 
 ### Fixed
 
+- `impact index --force` left no mark of its version, so the next run indexed everything again.
+- Swift: `self` in `extension Collection<Row>` or `extension Array where Element == Row` has
+  elements of that type, so calls on them are found.
+- Swift: code behind a spot the parser can't read belongs to the function it is in, not to the
+  file.
 - Swift: a computed property is found when an enum case, or a type of the same name in
   another package, has a stored member called the same.
 - Swift: reading a property no longer counts as a use of a function with the same name.

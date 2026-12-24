@@ -4,12 +4,13 @@
 use std::rc::Rc;
 
 use impact_core::receivers::{Argument, Fact, Says, Value, Written, CONVERSION};
-use impact_core::{EdgeKind, ParameterShape, RefDecl, RefTarget};
+use impact_core::visible::Place;
+use impact_core::{EdgeKind, Manner, Mode, ParameterShape, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::references::{given, Around, Reader};
 use crate::{child_of_kind, declared_name, function_declarator, named_children, parameters};
-use crate::{segments, text};
+use crate::{mode, segments, text};
 
 /// How many variables set to each other are followed.
 const MAX_VARIABLES: usize = 8;
@@ -19,6 +20,8 @@ pub(crate) struct Types<'t> {
     source: &'t str,
     /// Nothing is known about what they stand for.
     generics: Vec<&'t str>,
+    /// Whether nothing is asked of them either.
+    is_open: bool,
     /// The types that the functions around declare. A class stands for what it extends, as it
     /// isn't indexed.
     local: Vec<(&'t str, Written)>,
@@ -29,6 +32,7 @@ impl<'t> Types<'t> {
         Self {
             source,
             generics: Vec::new(),
+            is_open: false,
             local: Vec::new(),
         }
     }
@@ -178,7 +182,27 @@ impl<'t> Types<'t> {
         parameters(function, self.source, true)
             .into_iter()
             .map(|parameter| {
-                let written = nodes.next().map_or(Written::Unknown, |p| self.parameter(p));
+                let node = nodes.next();
+                let is_any = self.is_open
+                    && node.is_some_and(|p| {
+                        let of = p.child_by_field_name("type");
+                        let of = of.map_or("", |of| text(of, self.source));
+                        let declarator = p.child_by_field_name("declarator");
+                        let is_plain = declarator.is_none_or(|d| {
+                            matches!(
+                                d.kind(),
+                                "identifier"
+                                    | "reference_declarator"
+                                    | "abstract_reference_declarator"
+                            )
+                        });
+                        is_plain && self.generics.contains(&of)
+                    });
+                let written = match node {
+                    Some(_) if is_any => Written::Any,
+                    Some(parameter) => self.parameter(parameter),
+                    None => Written::Unknown,
+                };
                 (parameter.shape, written)
             })
             .collect()
@@ -196,6 +220,13 @@ impl<'t> Types<'t> {
         for name in template_parameters(template) {
             self.generics.push(text(name, self.source));
         }
+        let list = template.child_by_field_name("parameters");
+        let mut all = list.map(named_children).into_iter().flatten();
+        let written = text(template, self.source);
+        let written = written.split('{').next().unwrap_or(written);
+        self.is_open = all.all(|p| p.kind() == "type_parameter_declaration")
+            && !written.contains("enable_if")
+            && !written.contains("requires");
     }
 }
 
@@ -545,10 +576,7 @@ impl<'t> Reader<'t> {
         let Some(of) = field.child_by_field_name("argument") else {
             return Value::Unknown;
         };
-        let is_arrow = field
-            .child_by_field_name("operator")
-            .or_else(|| of.next_sibling())
-            .is_some_and(|operator| operator.kind() == "->");
+        let is_arrow = is_arrow(field);
         match self.value(of, depth, fuel) {
             of if !is_arrow || matches!(of, Value::Unknown | Value::Own) => of,
             of => Value::Pointed(Box::new(of)),
@@ -648,6 +676,135 @@ impl<'t> Reader<'t> {
             (Some(value), Some(fuel)) => self.value(value, depth, fuel),
             _ => Value::Unknown,
         }
+    }
+
+    /// Whether the call being read is on something it can change.
+    pub(crate) fn manner(&self, place: &Place) -> Manner {
+        let is_member = |n: &&Node| n.kind() == "field_expression";
+        // The call, and what is read of it.
+        let call = self.stack.last().filter(|n| n.kind() == "call_expression");
+        let callee = call.and_then(|c| c.child_by_field_name("function"));
+        match (callee.as_ref().filter(is_member), place) {
+            (Some(member), _) => self.manner_of(*member),
+            (None, Place::Bare(_) | Place::Own(_)) => self.manner_of_own(),
+            _ => Manner::Unknown,
+        }
+    }
+
+    /// Of `this`.
+    fn manner_of_own(&self) -> Manner {
+        let mut around = self.stack.iter().rev();
+        let function = around.find(|n| n.kind() == "function_definition");
+        match function.map(|f| mode(*f)) {
+            Some(Mode::Const | Mode::ConstLvalue) => Manner::Constant,
+            Some(_) => Manner::Changeable,
+            None => Manner::Unknown,
+        }
+    }
+
+    /// Of what stands in front of the `.` or `->` in `member`.
+    fn manner_of(&self, member: Node<'t>) -> Manner {
+        let Some(of) = member.child_by_field_name("argument") else {
+            return Manner::Unknown;
+        };
+        let is_arrow = is_arrow(member);
+        match of.kind() {
+            "this" => self.manner_of_own(),
+            "identifier" => {
+                let name = text(of, self.source);
+                match self.declaration_of(name, of.start_byte()) {
+                    Some((declaration, declarator)) => {
+                        self.manner_of_variable(declaration, declarator, is_arrow)
+                    }
+                    // What a member points to can be changed even if the member can't.
+                    None if is_arrow => Manner::Unknown,
+                    None => self.manner_of_own(),
+                }
+            }
+            "field_expression" if !is_arrow && !self::is_arrow(of) => self.manner_of(of),
+            "call_expression" => {
+                let callee = of.child_by_field_name("function");
+                match callee.map_or("", |c| text(c, self.source)) {
+                    "std::move" => Manner::Temporary,
+                    "std::as_const" => Manner::Constant,
+                    _ => Manner::Unknown,
+                }
+            }
+            _ => Manner::Unknown,
+        }
+    }
+
+    fn manner_of_variable(
+        &self,
+        declaration: Node<'t>,
+        declarator: Node<'t>,
+        is_arrow: bool,
+    ) -> Manner {
+        let is_const = named_children(declaration)
+            .into_iter()
+            .any(|c| c.kind() == "type_qualifier" && text(c, self.source).starts_with("const"));
+        let of = declaration.child_by_field_name("type");
+        let is_open = of.is_none_or(is_auto);
+        let mut is_pointer = false;
+        let mut is_reference = false;
+        let mut next = Some(declarator);
+        while let Some(declarator) = next {
+            is_pointer |= declarator.kind() == "pointer_declarator";
+            is_reference |= declarator.kind() == "reference_declarator";
+            if declarator.kind() == "structured_binding_declarator" {
+                return Manner::Unknown;
+            }
+            let first = declarator.named_child(0).filter(|_| is_reference);
+            next = declarator.child_by_field_name("declarator").or(first);
+        }
+        match (is_const, is_arrow) {
+            (_, true) if !is_pointer => Manner::Unknown,
+            (true, _) => Manner::Constant,
+            (false, true) => Manner::Changeable,
+            (false, false) if is_open && is_reference => Manner::Unknown,
+            (false, false) => Manner::Changeable,
+        }
+    }
+
+    /// The declaration of the variable `name` in sight at `position`, and its own part of it.
+    fn declaration_of(&self, name: &str, position: usize) -> Option<(Node<'t>, Node<'t>)> {
+        let is_it = |declarator: &Node<'t>| {
+            declared_name(*declarator).is_some_and(|own| text(own, self.source) == name)
+        };
+        let named = |declaration: Node<'t>| -> Option<(Node<'t>, Node<'t>)> {
+            let mut cursor = declaration.walk();
+            let mut all = declaration.children_by_field_name("declarator", &mut cursor);
+            all.find(is_it).map(|declarator| (declaration, declarator))
+        };
+        for around in self.stack.iter().rev() {
+            let found = match around.kind() {
+                "class_specifier" | "struct_specifier" | "namespace_definition" => return None,
+                "compound_statement" | "case_statement" | "for_statement" | "init_statement"
+                | "condition_clause" => {
+                    let children = self.declaring(*around);
+                    let before = children.iter().rev().filter(|c| c.end_byte() <= position);
+                    before.copied().find_map(named)
+                }
+                "for_range_loop" => named(*around),
+                "function_definition" | "lambda_expression" | "catch_clause" => {
+                    let declarator = around.child_by_field_name("declarator");
+                    let function = declarator.and_then(|d| match d.kind() {
+                        "abstract_function_declarator" => Some(d),
+                        _ => function_declarator(d),
+                    });
+                    let list = function
+                        .unwrap_or(*around)
+                        .child_by_field_name("parameters");
+                    let list = list.map(named_children).into_iter().flatten();
+                    list.into_iter().find_map(named)
+                }
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// What the variable `name` holds at `position`, or `None` if the function has none.
@@ -824,6 +981,15 @@ impl<'t> Reader<'t> {
             None => element,
         })
     }
+}
+
+/// Whether a `field_expression` is written with `->`.
+fn is_arrow(member: Node) -> bool {
+    let of = member.child_by_field_name("argument");
+    member
+        .child_by_field_name("operator")
+        .or_else(|| of?.next_sibling())
+        .is_some_and(|operator| operator.kind() == "->")
 }
 
 /// The type of a number written like this.

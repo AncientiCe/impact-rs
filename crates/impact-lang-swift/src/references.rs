@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use impact_core::receivers::{Argument, Handed, Value};
 use impact_core::visible::{Given, Place, Use};
-use impact_core::{EdgeKind, FileAst, NodeKind, RefDecl, RefTarget};
+use impact_core::{EdgeKind, FileAst, Manner, NodeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::values::Bindings;
@@ -57,6 +57,7 @@ pub(crate) fn extract(ast: &FileAst, outline: &[Declared]) -> Vec<RefDecl> {
         paths: outline.iter().map(|d| (d.node.id(), d)).collect(),
         found: Vec::new(),
         stack: Vec::new(),
+        last: None,
         function_locals: HashMap::new(),
         bindings: RefCell::default(),
         values: RefCell::default(),
@@ -95,6 +96,8 @@ pub(crate) struct Reader<'t> {
     pub(crate) module: String,
     paths: HashMap<usize, &'t Declared<'t>>,
     pub(crate) found: Vec<RefDecl>,
+    /// Where the code of the last declaration read sits.
+    last: Option<Around<'t>>,
     /// The nodes being read, the innermost last.
     pub(crate) stack: Vec<Node<'t>>,
     /// The `Around::locals` of each function read so far.
@@ -125,6 +128,10 @@ impl<'t> Reader<'t> {
         place: Place,
         call: Option<Call>,
     ) {
+        let manner = match call {
+            Some(_) => self.manner(),
+            None => Manner::Unknown,
+        };
         let (given, arguments) = call.unzip();
         let is_telling = |argument: &Argument| *argument != Argument::Value(Value::Unknown);
         let arguments = arguments.filter(|arguments| arguments.iter().any(is_telling));
@@ -144,8 +151,25 @@ impl<'t> Reader<'t> {
                 place,
                 given,
                 handed,
+                manner,
             }),
         });
+    }
+
+    /// Whether the code being read is awaited: an `await` in front counts for all behind it.
+    fn manner(&self) -> Manner {
+        for node in self.stack.iter().rev() {
+            match node.kind() {
+                "await_expression" => return Manner::Awaited,
+                "lambda_literal" | "function_declaration" => break,
+                // `async let row = load()`
+                "property_declaration" if text(*node, self.source).starts_with("async") => {
+                    return Manner::Awaited;
+                }
+                _ => {}
+            }
+        }
+        Manner::Unawaited
     }
 
     fn read(&mut self, node: Node<'t>, around: &Around<'t>) {
@@ -183,11 +207,13 @@ impl<'t> Reader<'t> {
                 self.function_locals
                     .insert(node.id(), entered.locals.clone());
             }
+            self.last = Some(entered.clone());
             inner = Some(entered);
         }
         let around = inner.as_ref().unwrap_or(around);
         self.note(node, around);
         match node.kind() {
+            "source_file" => self.file(node, around),
             _ if is_call(node) => self.call(node, around),
             "navigation_expression" => self.member(node, around),
             // The case of an enum: `if case .sold = state`.
@@ -210,6 +236,34 @@ impl<'t> Reader<'t> {
             "attribute" => self.attribute(node, around),
             _ if is_implicit(node) => self.implicit_member(node, node, None, around),
             _ => self.children(node, around),
+        }
+    }
+
+    /// Only a `main.swift` has code outside every declaration. In other files that is what
+    /// is left of one that the parser couldn't read to its end.
+    fn file(&mut self, node: Node<'t>, around: &Around<'t>) {
+        let mut lost: Option<Around<'t>> = None;
+        let children = named_children(node);
+        for (at, child) in children.iter().enumerate() {
+            let is_code = match child.kind() {
+                // A variable in there, if what it is in is only closed further down.
+                "property_declaration" => {
+                    let is_other = |n: &&Node| {
+                        n.is_error()
+                            || n.kind().ends_with("_declaration") && n.kind() != child.kind()
+                    };
+                    let next = children[at..].iter().find(is_other);
+                    next.is_some_and(|n| text(*n, self.source).starts_with('}'))
+                }
+                kind => !kind.ends_with("_declaration") && !child.is_error(),
+            };
+            self.last = None;
+            self.read(*child, lost.as_ref().filter(|_| is_code).unwrap_or(around));
+            if child.is_error() {
+                lost = self.last.take().or(lost);
+            } else if !is_code {
+                lost = None;
+            }
         }
     }
 

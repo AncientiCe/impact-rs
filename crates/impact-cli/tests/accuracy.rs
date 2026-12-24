@@ -1551,3 +1551,69 @@ fn removing_a_field_reaches_what_uses_it() {
         }
     }
 }
+
+#[test]
+fn swift_overloads_differing_in_async_are_told_apart() {
+    let project = Project::index("swift_effects");
+    check_overloads(
+        &project,
+        "Sources::Shop::Store",
+        &[
+            ("load[(_: Int)]", &["loadNow"]),
+            ("load[(_: Int) async]", &["loadLater"]),
+            ("work[(_: (Row) -> Void)]", &["workNow"]),
+            ("work[(_: (Row) async -> Void)]", &["workLater"]),
+        ],
+    );
+}
+
+#[test]
+fn swift_self_in_an_extension_has_its_element_type() {
+    let project = Project::index("swift_effects");
+    let expected = ["scanEach", "scanLast", "scanOne"];
+    assert_eq!(
+        sure(&project, "Sources::Shop::Row::scan", "Exact"),
+        expected
+    );
+    assert_eq!(project.direct("Sources::Shop::Other::scan"), []);
+}
+
+/// Only `main.swift` has code outside every declaration.
+#[test]
+fn swift_code_behind_a_syntax_error_belongs_to_the_declaration_in_front() {
+    let project = Project::index("swift_effects");
+    let stamp = "Sources::Formatter::Formatter::stamp";
+    assert_eq!(sure(&project, stamp, "Probable"), ["indent"]);
+    let swap = "Sources::Formatter::Formatter::swap";
+    assert_eq!(sure(&project, swap, "Probable"), ["indent"]);
+}
+
+#[test]
+fn cpp_overloads_differing_in_const_and_references_are_told_apart() {
+    let project = Project::index("cpp_qualifiers");
+    let expected: &[(&str, &[&str])] = &[
+        ("front[()]", &["changes", "owns", "poke"]),
+        ("front[() const]", &["loops", "peek", "points", "reads"]),
+        ("take[() const&]", &["keeps"]),
+        ("take[() &&]", &["moves"]),
+        ("write[(T const&)]", &["number"]),
+        ("write[(bool)]", &["flag"]),
+        ("write[(double)]", &[]),
+    ];
+    check_overloads(&project, "buffer::Buffer", expected);
+    let either = sure(&project, "buffer::Buffer::front[() const]", "Probable");
+    assert_eq!(either, ["unknown"]);
+}
+
+/// `shop::format` could be the member of a type as far as the names went, and a bare `printf`
+/// was the project's own for certain.
+#[test]
+fn cpp_names_in_a_namespace_a_macro_opens_are_no_members() {
+    let project = Project::index("cpp_macro_namespace");
+    let format = "format::format";
+    assert_eq!(sure(&project, format, "Probable"), ["free_function"]);
+    assert_eq!(project.direct("format::formatter::format"), []);
+    let printf = "format::printf";
+    assert_eq!(sure(&project, printf, "Probable"), ["by_namespace"]);
+    assert_eq!(sure(&project, printf, "Heuristic"), ["by_library"]);
+}

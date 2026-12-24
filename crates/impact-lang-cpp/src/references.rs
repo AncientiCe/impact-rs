@@ -6,13 +6,57 @@ use std::rc::Rc;
 
 use impact_core::receivers::{Argument, Handed, Value};
 use impact_core::visible::{Given, Place, Use};
-use impact_core::{EdgeKind, FileAst, NodeKind, RefDecl, RefTarget};
+use impact_core::{EdgeKind, FileAst, Manner, NodeKind, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::{
     arguments_of_block, child_of_kind, declared_name, function_declarator, is_class_name, macros,
     module_prefix, module_scope, named_children, parameters, segments, text, Declared,
 };
+
+/// Functions of C's library that are called without a namespace.
+const C_LIBRARY: &[&str] = &[
+    "abort",
+    "atoi",
+    "calloc",
+    "exit",
+    "fclose",
+    "fflush",
+    "fgets",
+    "fopen",
+    "fprintf",
+    "fputs",
+    "fread",
+    "free",
+    "fwrite",
+    "getenv",
+    "malloc",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "perror",
+    "printf",
+    "putchar",
+    "puts",
+    "realloc",
+    "snprintf",
+    "sprintf",
+    "sscanf",
+    "strchr",
+    "strcmp",
+    "strcpy",
+    "strlen",
+    "strncmp",
+    "strncpy",
+    "strstr",
+    "strtol",
+    "strtoul",
+    "vfprintf",
+    "vprintf",
+    "vsnprintf",
+];
 
 /// Members the standard library's types also have. A call of one on something unknown is
 /// more likely theirs than the project's.
@@ -105,6 +149,12 @@ pub(crate) struct Reader<'t> {
 }
 
 impl<'t> Reader<'t> {
+    /// Whether this file has a function of this name.
+    fn declares(&self, name: &str) -> bool {
+        let mut own = self.paths.values();
+        own.any(|d| d.path.rsplit("::").next() == Some(name))
+    }
+
     fn refer(
         &mut self,
         around: &Around<'t>,
@@ -126,6 +176,10 @@ impl<'t> Reader<'t> {
         given: Option<Vec<Given>>,
         arguments: Vec<Argument>,
     ) {
+        let manner = match given {
+            Some(_) => self.manner(&place),
+            None => Manner::Unknown,
+        };
         let is_telling = arguments
             .iter()
             .any(|argument| *argument != Argument::Value(Value::Unknown));
@@ -145,6 +199,7 @@ impl<'t> Reader<'t> {
                 place,
                 given,
                 handed,
+                manner,
             }),
         });
     }
@@ -331,7 +386,11 @@ impl<'t> Reader<'t> {
                 "identifier" => {
                     let name = text(named, self.source);
                     if !around.locals.contains(name) {
-                        let place = Place::Bare(around.types.clone());
+                        let is_library = C_LIBRARY.contains(&name) && !self.declares(name);
+                        let place = match is_library {
+                            true => Place::Named("std".to_string()),
+                            false => Place::Bare(around.types.clone()),
+                        };
                         self.refer_with(around, EdgeKind::Calls, name, place, given, handed);
                     }
                 }

@@ -6,14 +6,14 @@ use std::rc::Rc;
 
 use impact_core::receivers::{Argument, Fact, Says, Value, Written};
 use impact_core::visible::Given;
-use impact_core::{EdgeKind, RefDecl, RefTarget};
+use impact_core::{EdgeKind, Mode, RefDecl, RefTarget};
 use tree_sitter::Node;
 
 use crate::references::{
     arguments, attribute_arguments, is_implicit, really_called, taken_apart, Around, Reader,
 };
 use crate::{child_of_kind, declared_name, first_identifier, is_call, named_children, parameters};
-use crate::{text, Parameter};
+use crate::{is_extension, mode, text, Parameter};
 
 /// How many variables set to each other are followed.
 const MAX_VARIABLES: usize = 8;
@@ -340,6 +340,7 @@ impl<'t> Reader<'t> {
                             is_optional: Some(false),
                             is_variadic: false,
                             is_function: false,
+                            is_async: false,
                         };
                         takes.push((shape, types.written(part)));
                     }
@@ -363,6 +364,38 @@ impl<'t> Reader<'t> {
         });
     }
 
+    /// `self`. In an extension that says what the type is made of, as in
+    /// `extension Collection<Row>` and `extension Array where Element == Row`, it is that.
+    fn own(&self, depth: usize) -> Value {
+        let mut around = self.stack[..depth].iter().rev();
+        let extension = around.find(|n| n.kind() == "class_declaration");
+        let Some(extension) = extension.filter(|n| is_extension(**n)) else {
+            return Value::Own;
+        };
+        let types = Types::new(self.source);
+        let name = extension.child_by_field_name("name");
+        let written = name.map_or(Written::Unknown, |name| types.written(name));
+        let Written::Named(name, mut arguments) = written else {
+            return Value::Own;
+        };
+        if arguments.is_empty() {
+            let constraints = child_of_kind(*extension, "type_constraints");
+            let constraints = constraints.map(named_children).into_iter().flatten();
+            let element = constraints
+                .filter_map(|c| child_of_kind(c, "equality_constraint"))
+                .find(|c| {
+                    let of = c.child_by_field_name("constrained_type");
+                    of.is_some_and(|of| text(of, self.source) == "Element")
+                });
+            let element = element.and_then(|c| c.child_by_field_name("name"));
+            arguments.extend(element.map(|element| types.written(element)));
+        }
+        match arguments.is_empty() {
+            true => Value::Own,
+            false => Value::Of(Written::Named(name, arguments)),
+        }
+    }
+
     /// `node`, read right now.
     pub(crate) fn value_here(&self, node: Node<'t>) -> Value {
         self.value(node, self.stack.len(), MAX_VARIABLES)
@@ -384,7 +417,7 @@ impl<'t> Reader<'t> {
                     None => Value::Name(name.trim_matches('`').to_string()),
                 }
             }
-            "self_expression" => Value::Own,
+            "self_expression" => self.own(depth),
             "super_expression" => Value::Base,
             "user_type" => Value::Type(self.types(depth).written(node)),
             "navigation_expression" => {
@@ -936,7 +969,10 @@ impl<'t> Reader<'t> {
         let written = text(node, self.source);
         match node.kind() {
             "value_argument" => inner("value"),
-            "lambda_literal" => Argument::Closure(self.named_by(node)),
+            "lambda_literal" => Argument::Closure {
+                count: self.named_by(node),
+                is_async: awaits(node),
+            },
             "line_string_literal" | "multi_line_string_literal" | "raw_string_literal" => {
                 literal("String")
             }
@@ -1156,6 +1192,23 @@ fn numbered(node: Node, source: &str) -> usize {
     let own = own.and_then(|number| number.parse::<usize>().ok());
     own.map_or(0, |number| number + 1)
         .max(inner.unwrap_or_default())
+}
+
+/// Whether code in a closure awaits something, or it says that it is asynchronous.
+fn awaits(closure: Node) -> bool {
+    let is_inner = |n: &Node| n.kind() == "lambda_literal" || is_function(*n);
+    let mut inside: Vec<Node> = named_children(closure);
+    while let Some(node) = inside.pop() {
+        if node.kind() == "await_expression" {
+            return true;
+        }
+        let says_so = node.kind() == "lambda_function_type";
+        if says_so && mode(node) == Mode::Async {
+            return true;
+        }
+        inside.extend(named_children(node).into_iter().filter(|n| !is_inner(n)));
+    }
+    false
 }
 
 fn is_function(node: Node) -> bool {

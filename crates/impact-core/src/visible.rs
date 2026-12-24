@@ -18,7 +18,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{RefDecl, RefTarget};
-use crate::graph::{Confidence, EdgeKind, Node, NodeId, NodeKind, ParameterShape, SymbolGraph};
+use crate::graph::{
+    Confidence, EdgeKind, Manner, Node, NodeId, NodeKind, ParameterShape, SymbolGraph,
+};
 use crate::receivers::{self, Fact, Handed, Known, Receivers, Says, Suit, Type, Value, Written};
 
 /// How a file uses a name.
@@ -31,6 +33,7 @@ pub struct Use {
     pub given: Option<Vec<Given>>,
     /// The things it gives, if any of them says something about the function.
     pub handed: Option<Box<Handed>>,
+    pub manner: Manner,
 }
 
 /// What stands in front of a name.
@@ -128,6 +131,7 @@ impl Named<'_> {
 struct Call<'c> {
     given: &'c [Given],
     handed: Option<&'c Handed>,
+    manner: Manner,
     /// The module path of the file it is in.
     module: &'c str,
     /// What `handed` has, followed once it is needed.
@@ -139,6 +143,7 @@ impl<'c> Call<'c> {
         Some(Self {
             given: used.given.as_deref()?,
             handed: used.handed.as_deref(),
+            manner: used.manner,
             module: &used.module,
             known: OnceCell::new(),
         })
@@ -402,9 +407,17 @@ impl<'g> Names<'g> {
                 } else if !held.is_empty() {
                     add_held(held, add);
                 } else if !is_type && kind == EdgeKind::Calls && !constructs(owner, name) {
-                    // Another name for a type, or a namespace a macro opens.
-                    let any = self.fitting(all, call);
-                    add(any, Confidence::Heuristic);
+                    // A namespace a macro opens, or another name for a type.
+                    let free = all.iter().filter(|n| !self.is_member(n)).copied().collect();
+                    let free = self.fitting(free, call);
+                    if free.is_empty() {
+                        return add(self.fitting(all, call), Confidence::Heuristic);
+                    }
+                    let confidence = match owner == LIBRARY {
+                        true => Confidence::Heuristic,
+                        false => by_name_alone(&free).weaker(Confidence::Probable),
+                    };
+                    add(free, confidence);
                 }
             }
             Place::Field(types) => {
@@ -586,7 +599,38 @@ impl<'g> Names<'g> {
         };
         let best = fits.iter().map(|(_, fit, _)| *fit).max();
         let fits = fits.into_iter().filter(|(_, fit, _)| Some(*fit) == best);
-        fits.map(|(named, ..)| named).collect()
+        self.called_so(fits.map(|(named, ..)| named).collect(), call.manner)
+    }
+
+    /// Of functions that take the same, the one meant for a call made like this.
+    fn called_so<'a>(&self, found: Vec<&'a Named<'g>>, manner: Manner) -> Vec<&'a Named<'g>> {
+        let wanted = manner.wanted();
+        if found.len() < 2 || wanted.is_empty() {
+            return found;
+        }
+        let rank = |n: &Named| {
+            let mode = n.node.method.as_ref().map(|m| m.mode).unwrap_or_default();
+            wanted
+                .iter()
+                .position(|w| *w == mode)
+                .unwrap_or(wanted.len())
+        };
+        let takes = |n: &Named| match self.functions.get(n.node.qualified_path.as_str()) {
+            Some(Fact {
+                says: Says::Gives(takes, _),
+                ..
+            }) => Some(takes),
+            _ => None,
+        };
+        let is_beaten = |one: &Named| {
+            found.iter().any(|other| {
+                rank(other) < rank(one)
+                    && other.inside().eq(one.inside())
+                    && takes(other) == takes(one)
+            })
+        };
+        let left = found.iter().copied().filter(|n| !is_beaten(n));
+        left.collect()
     }
 
     /// Those whose parameters can be what a call hands them, without the overloads that
@@ -788,6 +832,10 @@ fn ends_with(path: &str, owner: &str, name: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(owner))
         .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
 }
+
+/// The namespace of a language's own library. A function of the project can still be meant
+/// where only the name says that something is from there.
+const LIBRARY: &str = "std";
 
 fn sure_if_one(found: &[&Named]) -> Confidence {
     match found.len() {

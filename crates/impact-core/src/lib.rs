@@ -29,8 +29,8 @@ pub use engine::{
     IndirectFileGroup, SummaryCounts, SummaryReport, DEFAULT_SUMMARY_GROUP_LIMIT,
 };
 pub use graph::{
-    Confidence, ContractKind, Edge, EdgeKind, MethodShape, Node, NodeId, NodeKind, ParameterShape,
-    SymbolGraph,
+    Confidence, ContractKind, Edge, EdgeKind, Manner, MethodShape, Mode, Node, NodeId, NodeKind,
+    ParameterShape, SymbolGraph,
 };
 pub use indexer::{IndexStats, Indexer};
 pub use linker::{link, Resolver};

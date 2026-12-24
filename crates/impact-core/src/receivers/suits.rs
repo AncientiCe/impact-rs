@@ -32,8 +32,12 @@ pub enum Argument {
         name: String,
         is_called: bool,
     },
-    /// A closure that names so many parameters.
-    Closure(usize),
+    Closure {
+        /// How many parameters it names.
+        count: usize,
+        /// Whether it awaits something.
+        is_async: bool,
+    },
     /// `\.cart.total`, the names behind the type it starts from.
     Path(Vec<String>),
 }
@@ -44,7 +48,7 @@ pub(crate) enum Known {
     Literal(String),
     List(Box<Known>),
     Case(String, bool),
-    Closure(usize),
+    Closure(usize, bool),
     Path(Vec<String>),
 }
 
@@ -58,6 +62,8 @@ pub(crate) enum Suit {
     Made,
     /// As one of the things the parameter's type stands for.
     Converted,
+    /// As it is, by a parameter that takes anything.
+    Taken,
     Exactly,
 }
 
@@ -80,7 +86,7 @@ impl<'g> Receivers<'g> {
             Argument::Literal(name) => Known::Literal(name.clone()),
             Argument::List(first) => Known::List(Box::new(self.known(first, module, types))),
             Argument::Case { name, is_called } => Known::Case(name.clone(), *is_called),
-            Argument::Closure(count) => Known::Closure(*count),
+            Argument::Closure { count, is_async } => Known::Closure(*count, *is_async),
             Argument::Path(names) => Known::Path(names.clone()),
         }
     }
@@ -93,6 +99,12 @@ impl<'g> Receivers<'g> {
         (shape, written): &(ParameterShape, Written),
         is_converting: bool,
     ) -> Suit {
+        if *written == Written::Any {
+            return match given {
+                Known::Of(Type::Unknown) => Suit::Unknown,
+                _ => Suit::Taken,
+            };
+        }
         self.steps.set(0);
         let scope = Scope {
             module: &fact.module,
@@ -113,7 +125,13 @@ impl<'g> Receivers<'g> {
             true => Making::Once,
             false => Making::Never,
         };
-        self.known_suits(given, &wanted, making)
+        let suit = self.known_suits(given, &wanted, making);
+        match given {
+            // One that awaits can only be given to a function that lets it.
+            Known::Closure(_, true) if shape.is_function && !shape.is_async => Suit::No,
+            Known::Closure(_, false) if shape.is_async => suit.min(Suit::Made),
+            _ => suit,
+        }
     }
 
     fn known_suits(&self, given: &Known, wanted: &Type, making: Making) -> Suit {
@@ -149,14 +167,14 @@ impl<'g> Receivers<'g> {
                 self.suits(&held, &wanted.argument(1), Making::Never)
             }
             (Known::Path(_), _) => Suit::Unknown,
-            (Known::Closure(count), Type::Function(takes, _)) => match &takes[..] {
+            (Known::Closure(count, _), Type::Function(takes, _)) => match &takes[..] {
                 _ if takes.len() == *count => Suit::Converted,
                 [Type::Tuple(parts)] if parts.len() == *count => Suit::Converted,
                 [Type::Unknown] if *count > 1 => Suit::Unknown,
                 _ => Suit::No,
             },
-            (Known::Closure(_), _) if is_definite(wanted) => Suit::No,
-            (Known::Closure(_), _) => Suit::Unknown,
+            (Known::Closure(..), _) if is_definite(wanted) => Suit::No,
+            (Known::Closure(..), _) => Suit::Unknown,
         }
     }
 

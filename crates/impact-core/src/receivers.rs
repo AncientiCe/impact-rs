@@ -33,6 +33,8 @@ const MAX_CHOICES: usize = 4;
 pub enum Written {
     /// One that says nothing here, like a type parameter of the function around.
     Unknown,
+    /// A type parameter that takes whatever is given.
+    Any,
     /// `shop::Box<Cart>`. Swift's `[Row]` is an `Array<Row>`. An optional is what it wraps,
     /// and a reference what it refers to.
     Named(String, Vec<Written>),
@@ -471,7 +473,7 @@ impl<'g> Receivers<'g> {
             all.iter().map(|w| self.written(w, scope, depth)).collect()
         };
         match written {
-            Written::Unknown => Type::Unknown,
+            Written::Unknown | Written::Any => Type::Unknown,
             Written::Named(name, arguments) => {
                 let arguments = each(arguments);
                 match self.type_named(name, scope, depth) {
