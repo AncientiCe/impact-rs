@@ -174,3 +174,25 @@ fn removing_a_field_reaches_what_uses_it() {
         all("Exact", &["fields::calls"])
     );
 }
+
+#[test]
+fn what_other_crates_have_a_part_in_is_not_lost() {
+    let project = Project::index("rust_follow");
+    let users = |of: &str| project.direct(&format!("change signature of outside::{of}"));
+    assert_eq!(
+        users("Door::open"),
+        all("Exact", &["outside::through_another_name"])
+    );
+    assert_eq!(
+        users("Reason::is_fatal"),
+        all("Exact", &["outside::carried_by_a_case"])
+    );
+    assert_eq!(
+        users("Tap::drip"),
+        all("Exact", &["outside::through_what_every_type_gets"])
+    );
+    assert_eq!(
+        users("Steps::wrapped"),
+        all("Probable", &["outside::after_a_made_method"])
+    );
+}

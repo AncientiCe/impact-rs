@@ -179,6 +179,35 @@ fn is_open(name: &str) -> bool {
     )
 }
 
+/// Whether what a function gives is what the one it is given gives.
+fn is_led(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "map_or"
+            | "map_or_else"
+            | "map_while"
+            | "and_then"
+            | "then"
+            | "then_some"
+            | "fold"
+            | "try_fold"
+            | "scan"
+            | "filter_map"
+            | "find_map"
+            | "flat_map"
+    )
+}
+
+/// Whether it is only something a type of the project can do.
+fn is_trait(of: &Type) -> bool {
+    matches!(of, Type::Named { path, .. } if matches!(
+        path.as_str(),
+        "Clone" | "Copy" | "Debug" | "Default" | "Display" | "Eq" | "Hash" | "Ord" | "PartialEq"
+            | "PartialOrd" | "Send" | "Sized" | "Sync" | "Unpin"
+    ))
+}
+
 impl Rust {
     /// What is in something from outside the project, or comes out of it.
     fn inside(of: &Type) -> Type {
@@ -436,7 +465,13 @@ impl Library for Rust {
         };
         match known {
             Type::Unknown if !is_called && matches!(kind(of), Kind::Plain | Kind::Other) => {
-                Self::inside(of)
+                // What a variant of the project's own enum carries isn't in something nameless.
+                let case = name.split_once('.').map(|(case, _)| case);
+                match case {
+                    Some(case) if !matches!(case, "Some" | "Ok" | "Err" | "Ready") => Type::Unknown,
+                    _ if is_trait(of) => Type::Unknown,
+                    _ => Self::inside(of),
+                }
             }
             known => known,
         }
@@ -543,6 +578,7 @@ impl Library for Rust {
         match known {
             // Only what was put in can come out.
             Type::Unknown if is_outside && !is_open(name) => match gives {
+                Type::Unknown if is_led(name) => Type::Unknown,
                 Type::Unknown => Self::inside(of),
                 gives if kind(gives) == Kind::Tuple => {
                     let known = |at: &usize| gives.argument(*at) != Type::Unknown;
@@ -554,6 +590,10 @@ impl Library for Rust {
             },
             known => known,
         }
+    }
+
+    fn passes_on(&self) -> bool {
+        true
     }
 
     fn has_own(&self, of: &Type, name: &str) -> bool {

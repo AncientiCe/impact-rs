@@ -1,4 +1,5 @@
 pub mod fields;
+pub mod outside;
 pub mod row;
 pub mod shapes;
 pub mod store;

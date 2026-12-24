@@ -358,12 +358,15 @@ impl<'a> Values<'a> {
                     return;
                 };
                 let name = self.last_name(named);
-                let of = either(of, self.matched(named));
+                let named_so = self.matched(named);
+                let is_case = self.is_case(named);
                 self.bind_parts(pattern, range, |at| {
-                    either(
-                        member(of.clone(), &format!("{name}.{at}")),
-                        member(of.clone(), &at.to_string()),
-                    )
+                    let case = format!("{name}.{at}");
+                    if is_case {
+                        return either(member(of.clone(), &case), member(named_so.clone(), &case));
+                    }
+                    let of = either(of.clone(), named_so.clone());
+                    either(member(of.clone(), &case), member(of, &at.to_string()))
                 });
             }
             "struct_pattern" => {
