@@ -1459,7 +1459,22 @@ impl<'g> Located<'g> {
         }
         let paths = [path, format!("{module}::index::{name}")];
         let told = paths.into_iter().find(|path| self.told.contains(path));
+        let told = told.or_else(|| self.told_at_crate_root(from, module, name));
         told.map(|path| format!("::{path}"))
+    }
+
+    /// The same for `crate::shop::TAX` where the adapter couldn't tell where the crate starts.
+    fn told_at_crate_root(&self, from: &str, module: &str, name: &str) -> Option<String> {
+        let rest = module.strip_prefix(UNKNOWN_CRATE_ROOT)?;
+        if !rest.is_empty() && !rest.starts_with("::") {
+            return None;
+        }
+        let segments: Vec<&str> = from.split("::").collect();
+        (0..=segments.len())
+            .rev()
+            .map(|depth| format!("{}{rest}::{name}", segments[..depth].join("::")))
+            .map(|path| path.trim_start_matches("::").to_string())
+            .find(|path| self.told.contains(path))
     }
 }
 
@@ -1469,7 +1484,9 @@ impl Modules for Located<'_> {
         if let Some(known) = self.known.borrow().get(&key) {
             return known.clone();
         }
-        let found = self.look(from, module, name);
+        let found = module
+            .split('|')
+            .find_map(|module| self.look(from, module, name));
         self.known.borrow_mut().insert(key, found.clone());
         found
     }
@@ -1490,6 +1507,12 @@ impl Modules for Located<'_> {
                 None => return false,
             }
         }
+    }
+
+    fn is_outside(&self, from: &str, module: &str) -> bool {
+        let package = self.around.get(from).and_then(|(_, package)| *package);
+        let rewritten = package.and_then(|p| self.scopes.packages.rewrite_module(p, module));
+        rewritten.is_some_and(|module| within_module(&module, EXTERNAL))
     }
 }
 

@@ -41,7 +41,8 @@ pub enum Written {
     /// and a reference what it refers to.
     Named(String, Vec<Written>),
     /// The type a module has under a name, for a language with imports (see `followed`): the
-    /// module, the name and what the type is made with.
+    /// module, the name and what the type is made with. `a|b` is whichever of these modules has
+    /// the name, where both are imported whole.
     In(String, String, Vec<Written>),
     /// `(row: Row, Int)`.
     Tuple(Vec<(String, Written)>),
@@ -94,6 +95,16 @@ pub enum Value {
     Payload(Box<Value>, String, usize),
     /// Some of them: `[row, other]`.
     List(Box<Value>),
+    /// Something of the language's own library, by the name of its type, and what that is made
+    /// of: Rust's `Some(row)`.
+    Made(String, Vec<Value>),
+    /// A call, with what the closure or the other things it is given lead to: in
+    /// `rows.map(|row| row.cart())` a cart. It counts where the called function's own type
+    /// says too little.
+    Handing {
+        call: Box<Value>,
+        gives: Box<Value>,
+    },
     /// The first of the two whose type is known.
     Either(Box<Value>, Box<Value>),
     /// One of these. Which one can't be told.
@@ -134,8 +145,12 @@ impl Value {
             | Value::List(of)
             | Value::Given { to: of, .. }
             | Value::Wanted { to: of, .. } => of.is_supposed(),
-            Value::Either(one, other) => one.is_supposed() || other.is_supposed(),
-            Value::OneOf(all) => all.iter().any(Value::is_supposed),
+            Value::Either(one, other)
+            | Value::Handing {
+                call: one,
+                gives: other,
+            } => one.is_supposed() || other.is_supposed(),
+            Value::OneOf(all) | Value::Made(_, all) => all.iter().any(Value::is_supposed),
             Value::Unknown
             | Value::Of(_)
             | Value::Type(_)
@@ -312,6 +327,9 @@ pub(crate) trait Modules {
 
     /// Whether `module`, or one it is inside, is the project's.
     fn is_own(&self, from: &str, module: &str) -> bool;
+
+    /// Whether `module` is known to be from outside the project, to the code of `from`.
+    fn is_outside(&self, from: &str, module: &str) -> bool;
 }
 
 impl<'g> Receivers<'g> {
@@ -324,7 +342,7 @@ impl<'g> Receivers<'g> {
 
     /// The type written like this in what `fact` says.
     pub(crate) fn written_in(&self, written: &Written, fact: &Fact) -> Type {
-        self.steps.set(0);
+        self.start();
         let scope = Scope {
             module: &fact.module,
             types: fact.types.get(1..).unwrap_or_default(),
@@ -348,7 +366,9 @@ impl<'g> Receivers<'g> {
             modules.locate(scope.module, module, name)
         });
         let Some(path) = path else {
-            let is_own = |imported: Imported| imported.modules.is_own(scope.module, module);
+            let is_own = |imported: Imported| {
+                !imported.library.passes_on() && imported.modules.is_own(scope.module, module)
+            };
             return match given {
                 // A module, or something that isn't indexed.
                 None if self.imported.is_some_and(is_own) => Type::Unknown,
@@ -413,7 +433,7 @@ impl<'g> Receivers<'g> {
 
     /// The type of `value`, written in a file with this module path, inside `types`.
     pub(crate) fn follow(&self, value: &Value, module: &str, types: &[String]) -> Type {
-        self.steps.set(0);
+        self.start();
         let scope = Scope {
             module,
             types,
@@ -426,7 +446,7 @@ impl<'g> Receivers<'g> {
     /// Whether some declaration gives the type at `path`, or one it extends, a member of this
     /// name.
     pub(crate) fn has_member(&self, path: &str, name: &str) -> bool {
-        self.steps.set(0);
+        self.start();
         let of = Type::Named {
             path: path.to_string(),
             is_declared: true,
@@ -438,7 +458,7 @@ impl<'g> Receivers<'g> {
     /// Whether the type at `path` extends one from outside the project, whose members aren't
     /// known.
     pub(crate) fn extends_outside(&self, path: &str) -> bool {
-        self.steps.set(0);
+        self.start();
         let of = Type::Named {
             path: path.to_string(),
             is_declared: true,
@@ -454,6 +474,11 @@ impl<'g> Receivers<'g> {
                 }
             )
         })
+    }
+
+    /// To be called before something new is followed, whose steps are its own.
+    pub(crate) fn start(&self) {
+        self.steps.set(0);
     }
 
     fn is_spent(&self, depth: usize) -> bool {
@@ -546,6 +571,36 @@ impl<'g> Receivers<'g> {
                 let first = self.value(first, scope, depth);
                 Type::outside("Array", vec![first])
             }
+            Value::Made(name, of) => {
+                let of = of.iter().map(|of| self.value(of, scope, depth));
+                Type::outside(name, of.collect())
+            }
+            Value::Handing { call, gives } => self.value(call, scope, depth).or(|| {
+                let (Some(imported), Value::Call(callee, _)) = (self.imported, &**call) else {
+                    return Type::Unknown;
+                };
+                let given = |of: &Type, name: &str| {
+                    let gives = self.value(gives, scope, depth);
+                    self.ask_library(of, name, depth, &|of| {
+                        imported.library.given(of, name, &gives)
+                    })
+                };
+                match &**callee {
+                    Value::Member(of, name) => {
+                        let of = self.value(of, scope, depth);
+                        match self.is_unclear(&of, name) {
+                            true => Type::Unknown,
+                            false => given(&of, name),
+                        }
+                    }
+                    Value::In(module, name)
+                        if imported.modules.is_outside(scope.module, module) =>
+                    {
+                        given(&Type::outside("", Vec::new()), name)
+                    }
+                    _ => Type::Unknown,
+                }
+            }),
             Value::Either(first, second) => self
                 .value(first, scope, depth)
                 .or(|| self.value(second, scope, depth)),
@@ -706,6 +761,11 @@ impl<'g> Receivers<'g> {
             Some((first, rest)) => (first, Some(rest)),
             None => (name, None),
         };
+        // What the type itself says it is, and not a trait it has the function from.
+        if let ("Self", Some(rest), Some(_)) = (first, rest, self.imported) {
+            let found = self.inner_path(self.own(scope), rest, depth);
+            return Some(found.unwrap_or(Type::Unknown));
+        }
         if rest.is_none() {
             if let Some(found) = self.type_parameter(name, scope, depth) {
                 return Some(found);
@@ -803,8 +863,7 @@ impl<'g> Receivers<'g> {
                 let Says::Means(written) = &fact.says else {
                     continue;
                 };
-                let is_own = fact.types.first().is_some_and(|own| is_same(own, path));
-                if is_own {
+                if self.is_of(fact, path) {
                     let scope = Scope {
                         module: &fact.module,
                         types: &fact.types,
@@ -871,19 +930,34 @@ impl<'g> Receivers<'g> {
     fn is_whole(&self, path: &str) -> bool {
         let named = self.types.get(last_segment(path)).into_iter().flatten();
         named
-            .filter(|t| is_same(&t.path, path))
+            .filter(|t| self.is_same(&t.path, path))
             .any(|t| !t.is_partial)
+    }
+
+    /// Whether a fact is one of the type at `path`.
+    fn is_of(&self, fact: &Fact, path: &str) -> bool {
+        let own = fact.types.first();
+        own.is_some_and(|own| self.is_same(own, path))
+    }
+
+    /// Whether both paths are those of one type. With imports they are whole, and `Request`
+    /// is the one from outside the project and not `::shop::Request`.
+    fn is_same(&self, one: &str, other: &str) -> bool {
+        match self.imported {
+            Some(_) => one == other,
+            None => is_same(one, other),
+        }
     }
 
     fn is_type(&self, path: &str) -> bool {
         let named = self.types.get(last_segment(path));
-        named.is_some_and(|all| all.iter().any(|t| is_same(&t.path, path)))
+        named.is_some_and(|all| all.iter().any(|t| self.is_same(&t.path, path)))
     }
 
     /// What is said about the type at `path` and not about its members.
     fn facts_of(&self, path: &str) -> Vec<&'g Fact> {
         let named = self.facts.get(last_segment(path)).into_iter().flatten();
-        let own = named.filter(|f| matches!(f.says, Says::Extends(..)) && is_of(f, path));
+        let own = named.filter(|f| matches!(f.says, Says::Extends(..)) && self.is_of(f, path));
         own.copied().collect()
     }
 
@@ -941,7 +1015,7 @@ impl<'g> Receivers<'g> {
             let Type::Named { path, .. } = &of else {
                 continue;
             };
-            let found = members.iter().filter(|f| is_of(f, path));
+            let found = members.iter().filter(|f| self.is_of(f, path));
             let found: Vec<_> = found.map(|f| (*f, of.clone())).collect();
             if !found.is_empty() {
                 return found;
@@ -986,10 +1060,79 @@ impl<'g> Receivers<'g> {
                 })
             }
             Type::Named { .. } if name == "self" => of.clone(),
-            Type::Named { .. } => self
-                .member_of(of, name, given, depth)
-                .or(|| self.library(of, name, given, depth)),
+            Type::Named { .. } => {
+                let own = self.member_of(of, name, given, depth);
+                if own != Type::Unknown {
+                    return own;
+                }
+                let next = self.behind(of, name, depth);
+                if let Some(next) = next.as_ref().filter(|next| self.declares(next, name)) {
+                    return self.member(next, name, given, depth + 1);
+                }
+                if self.is_unclear(of, name) {
+                    return Type::Unknown;
+                }
+                self.library(of, name, given, depth).or(|| {
+                    next.map_or(Type::Unknown, |next| {
+                        self.member(&next, name, given, depth + 1)
+                    })
+                })
+            }
         }
+    }
+
+    /// Whether the project says what the member `name` of `of` is, or of one it can be.
+    fn declares(&self, of: &Type, name: &str) -> bool {
+        match of {
+            Type::OneOf(all) => all.iter().any(|of| self.declares(of, name)),
+            of => !self.members(of, name).is_empty(),
+        }
+    }
+
+    /// Whether `of` is something from outside the project that isn't known any closer, and the
+    /// project adds a member of this name to such types.
+    pub(crate) fn is_unclear(&self, of: &Type, name: &str) -> bool {
+        let is_nameless = |of: &Type| matches!(of, Type::Named { path, is_declared: false, .. } if path.is_empty());
+        let is_added = |fact: &&Fact| {
+            let own = fact.types.first();
+            matches!(fact.says, Says::Gives(..)) && own.is_some_and(|own| !self.is_type(own))
+        };
+        self.imported.is_some()
+            && is_nameless(of)
+            && self
+                .facts
+                .get(name)
+                .is_some_and(|all| all.iter().any(is_added))
+    }
+
+    /// What `of` stands for where it has no member `name` itself, as a Rust `Arc` does.
+    pub(crate) fn behind(&self, of: &Type, name: &str, depth: usize) -> Option<Type> {
+        if self.imported?.library.has_own(of, name) {
+            return None;
+        }
+        let next = self.target(of.clone(), "operator*", depth);
+        (next != *of).then_some(next)
+    }
+
+    /// What the library says about `of`, or about the types of the library that it extends.
+    fn ask_library(
+        &self,
+        of: &Type,
+        name: &str,
+        depth: usize,
+        says: &dyn Fn(&Type) -> Type,
+    ) -> Type {
+        if self.is_spent(depth) {
+            return Type::Unknown;
+        }
+        if let Type::OneOf(_) = of {
+            return of.then(&|of| self.ask_library(of, name, depth, says));
+        }
+        let found = self.outside(of, says);
+        found.or(|| match self.behind(of, name, depth) {
+            Some(next) => self.ask_library(&next, name, depth + 1, says),
+            None => Type::Unknown,
+        })
     }
 
     fn member_of(&self, of: &Type, name: &str, given: Option<&[Given]>, depth: usize) -> Type {
@@ -1132,7 +1275,19 @@ impl<'g> Receivers<'g> {
                 if name == "init" {
                     return self.wanted_by_constructor(&of, given, argument, depth);
                 }
-                let members = self.members(&of, name);
+                let mut of = of;
+                let mut members = self.members(&of, name);
+                for _ in 0..MAX_CHOICES {
+                    let next = match members.is_empty() {
+                        true => self.behind(&of, name, depth),
+                        false => None,
+                    };
+                    let Some(next) = next else {
+                        break;
+                    };
+                    members = self.members(&next, name);
+                    of = next;
+                }
                 own = Some(of);
                 members
             }
@@ -1285,7 +1440,8 @@ impl<'g> Receivers<'g> {
                     return own;
                 }
                 if let Some(imported) = self.imported {
-                    return own.or(|| self.outside(of, &|of| imported.library.index(of)));
+                    let says = |of: &Type| imported.library.index(of);
+                    return own.or(|| self.ask_library(of, "[]", depth, &says));
                 }
                 let element = match is_map(path) {
                     true => of.argument(1),
@@ -1310,7 +1466,10 @@ impl<'g> Receivers<'g> {
                     return found;
                 }
                 if let Some(imported) = self.imported {
-                    return imported.library.target(&of);
+                    let extended = self.with_extended(&of).into_iter();
+                    let mut targets = extended.map(|one| (imported.library.target(&one), one));
+                    let target = targets.find(|(target, one)| target != one);
+                    return target.map_or(of, |(target, _)| target);
                 }
                 match path.as_str() {
                     _ if *is_declared => of,
@@ -1342,12 +1501,13 @@ impl<'g> Receivers<'g> {
                         return found;
                     }
                 }
+                if let Some(imported) = self.imported {
+                    let says = |of: &Type| imported.library.element(of);
+                    return self.ask_library(of, "[]", depth, &says);
+                }
                 let begin = self.member_of(of, "begin", Some(&[]), depth);
                 if begin != Type::Unknown {
                     return self.target(begin, "operator*", depth);
-                }
-                if let Some(imported) = self.imported {
-                    return self.outside(of, &|of| imported.library.element(of));
                 }
                 match &arguments[..] {
                     _ if *is_declared => Type::Unknown,
@@ -1369,8 +1529,7 @@ impl<'g> Receivers<'g> {
     /// what the type was made with.
     fn library(&self, of: &Type, name: &str, given: Option<&[Given]>, depth: usize) -> Type {
         if let Some(imported) = self.imported {
-            let member = |of: &Type| imported.library.member(of, name, given.is_some());
-            return self.outside(of, &member);
+            return self.outside(of, &|of| imported.library.member(of, name, given.is_some()));
         }
         let Type::Named {
             path,
@@ -1469,7 +1628,9 @@ impl<'g> Receivers<'g> {
         depth: usize,
     ) -> Type {
         if let Some(imported) = self.imported {
-            return imported.library.handed_on(of, name, parameter, count);
+            let library = imported.library;
+            let says = |of: &Type| library.handed_on(of, name, parameter, count);
+            return self.ask_library(of, name, depth, &says);
         }
         let is_folding = name == "reduce";
         if is_folding && parameter == 0 {
@@ -1539,6 +1700,8 @@ fn part(of: &Type, at: usize) -> Type {
         Type::Tuple(parts) => parts.get(at).map_or(Type::Unknown, |(_, t)| t.clone()),
         Type::Function(takes, _) => takes.get(at).cloned().unwrap_or(Type::Unknown),
         Type::Named { path, .. } if path == "pair" || path == "tuple" => of.argument(at),
+        // A part of what has nothing of the project in it.
+        Type::Named { path, .. } if path.is_empty() => of.clone(),
         _ => Type::Unknown,
     }
 }
@@ -1560,11 +1723,6 @@ fn something(of: Type) -> Type {
         Type::OneOf(types) => Type::one_of(types.into_iter().map(something)),
         _ => Type::Unknown,
     }
-}
-
-/// Whether a fact is one of the type at `path`.
-fn is_of(fact: &Fact, path: &str) -> bool {
-    fact.types.first().is_some_and(|own| is_same(own, path))
 }
 
 /// Which parameter each argument of a call is for, if the function can be called that way.

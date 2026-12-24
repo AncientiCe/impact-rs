@@ -46,13 +46,16 @@ pub struct Follow {
     pub otherwise: Option<Box<RefTarget>>,
 }
 
+/// How many types standing for each other are gone through for a member.
+const MAX_BEHIND: usize = 8;
+
 /// The place of members that every type gets.
 const EVERY: &str = "*";
 
 /// The facts of the languages this handles, with the name and the language of each, once every
 /// member is with its type.
 pub(crate) struct Facts<'g> {
-    all: Vec<(&'g str, &'g str, Fact)>,
+    all: Vec<(String, &'g str, Fact)>,
     /// The real type at each place that only has members of it.
     meant: HashMap<String, String>,
 }
@@ -71,7 +74,7 @@ impl<'g> Facts<'g> {
             };
             let language = language_of(&r.from_qualified_path);
             if library::of_language(language).is_some() {
-                all.push((r.to_name.as_str(), language, (**fact).clone()));
+                all.push((r.to_name.clone(), language, (**fact).clone()));
             }
         }
         let types: HashSet<&str> = graph
@@ -84,7 +87,7 @@ impl<'g> Facts<'g> {
             let (Says::Means(written), Some(place)) = (&fact.says, fact.types.first()) else {
                 continue;
             };
-            let is_place = place.rsplit("::").next() == Some(name);
+            let is_place = place.rsplit("::").next() == Some(name.as_str());
             if !is_place || types.contains(place.trim_start_matches("::")) {
                 continue;
             }
@@ -98,8 +101,12 @@ impl<'g> Facts<'g> {
             };
             meant.insert(place.clone(), real);
         }
-        for (_, _, fact) in &mut all {
+        for (name, _, fact) in &mut all {
             if let Some(real) = fact.types.first().and_then(|own| meant.get(own)) {
+                // What a type extends goes by the type's name.
+                if matches!(fact.says, Says::Extends(..)) {
+                    *name = real.rsplit("::").next().unwrap_or(real).to_string();
+                }
                 fact.types[0] = real.clone();
             }
         }
@@ -194,10 +201,20 @@ impl<'g> Followed<'g> {
                 of
             }
         };
+        self.receivers.start();
         let mut found = match (&used.of, &of) {
             (Value::Base, Type::All(extended)) => self.first_of(extended, used)?,
-            _ => self.on(&of, used)?,
+            _ => self.on(&of, used, 0)?,
         };
+        if found.is_empty() {
+            let every = Type::Named {
+                path: EVERY.to_string(),
+                is_declared: true,
+                arguments: Vec::new(),
+            };
+            let every = self.own(&every, used).into_iter();
+            found.extend(every.map(|n| (n.id.clone(), Confidence::Probable)));
+        }
         let mut seen = HashSet::new();
         found.retain(|(id, _)| seen.insert(id.clone()));
         if used.of.is_supposed() {
@@ -224,19 +241,21 @@ impl<'g> Followed<'g> {
         Some(found.collect())
     }
 
-    fn on(&self, of: &Type, used: &Follow) -> Option<Vec<(NodeId, Confidence)>> {
+    fn on(&self, of: &Type, used: &Follow, depth: usize) -> Option<Vec<(NodeId, Confidence)>> {
         let (path, is_declared) = match of {
             Type::Unknown => return None,
-            Type::Itself(of) | Type::Pointer(of) => return self.on(of, used),
+            // `Arc::new` is that of the `Arc`, and not of what is in it.
+            Type::Itself(of) => return self.on(of, used, MAX_BEHIND),
+            Type::Pointer(of) => return self.on(of, used, depth),
             Type::Tuple(_) | Type::Function(..) => return Some(Vec::new()),
             Type::All(all) => {
-                let known: Vec<_> = all.iter().map(|of| self.on(of, used)).collect();
+                let known: Vec<_> = all.iter().map(|of| self.on(of, used, depth)).collect();
                 let is_known = known.iter().all(Option::is_some);
                 let found: Vec<_> = known.into_iter().flatten().flatten().collect();
                 return (is_known || !found.is_empty()).then_some(found);
             }
             Type::OneOf(all) => {
-                let known: Vec<_> = all.iter().map(|of| self.on(of, used)).collect();
+                let known: Vec<_> = all.iter().map(|of| self.on(of, used, depth)).collect();
                 let is_known = known.iter().all(Option::is_some);
                 let mut each: Vec<Vec<_>> = known.into_iter().flatten().collect();
                 each.retain(|found| !found.is_empty());
@@ -256,14 +275,7 @@ impl<'g> Followed<'g> {
             } => (path, *is_declared),
         };
         let extended = self.receivers.with_extended(of);
-        let own = extended
-            .iter()
-            .filter_map(|t| match t {
-                Type::Named { path, .. } => Some(self.at(path, used)),
-                _ => None,
-            })
-            .find(|own| !own.is_empty())
-            .unwrap_or_default();
+        let own = self.own(of, used);
         // Every type of the project that is an `Iterable` says nothing about this one.
         let can_differ = is_declared && !CONSTRUCTORS.contains(&used.member.as_str());
         let instead = match can_differ {
@@ -281,13 +293,38 @@ impl<'g> Followed<'g> {
                 .map(|n| (n.id.clone(), Confidence::Probable)),
         );
         if found.is_empty() {
-            let every = self.at(EVERY, used).into_iter();
-            found.extend(every.map(|n| (n.id.clone(), Confidence::Probable)));
+            let next = self.receivers.behind(of, &used.member, depth);
+            if let Some(next) = next.filter(|_| depth < MAX_BEHIND) {
+                let found = self.on(&next, used, depth + 1)?;
+                if !path.is_empty() || !found.is_empty() {
+                    let most = match path.is_empty() {
+                        // It only has something of that type in it.
+                        true => Confidence::Probable,
+                        false => Confidence::Exact,
+                    };
+                    let weaker =
+                        |(id, confidence): (NodeId, Confidence)| (id, confidence.weaker(most));
+                    return Some(found.into_iter().map(weaker).collect());
+                }
+            }
+            if used.is_called && self.receivers.is_unclear(of, &used.member) {
+                return None;
+            }
         }
         if found.is_empty() && extended.contains(&Type::Unknown) {
             return None;
         }
         Some(found)
+    }
+
+    /// The members that `of` has itself or from the nearest type it extends.
+    fn own(&self, of: &Type, used: &Follow) -> Vec<&'g Node> {
+        let extended = self.receivers.with_extended(of).into_iter();
+        let mut members = extended.filter_map(|t| match t {
+            Type::Named { path, .. } => Some(self.at(&path, used)),
+            _ => None,
+        });
+        members.find(|own| !own.is_empty()).unwrap_or_default()
     }
 
     /// The members of the type at `path` itself that can be meant.
@@ -298,9 +335,10 @@ impl<'g> Followed<'g> {
         let is_value = |n: &&Node| matches!(n.kind, NodeKind::Field | NodeKind::Value);
         let (values, functions): (Vec<&Node>, Vec<&Node>) = all.iter().partition(|n| is_value(n));
         match (used.is_called, functions.is_empty(), values.is_empty()) {
+            // In Rust `cart.total()` never calls what a field holds, and `cart.total` is never
+            // a method.
+            (true, true, _) | (false, _, true) if self.language == "rust" => Vec::new(),
             (true, false, _) | (false, _, true) => functions,
-            // In Rust `cart.total()` never calls what a field holds.
-            (true, true, _) if self.language == "rust" => Vec::new(),
             _ => values,
         }
     }

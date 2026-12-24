@@ -26,6 +26,25 @@ pub(crate) trait Library {
     /// What the function `name` of `of` hands the closure it is given, which names `count`
     /// parameters, as this one of them.
     fn handed_on(&self, of: &Type, name: &str, parameter: usize, count: usize) -> Type;
+
+    /// What the function `name` of `of` gives when what it is given, or the closure it is given,
+    /// leads to `gives`: a tuple of them unless it is one thing. Asked for where `member` says
+    /// nothing, and for `Type::Itself` as well.
+    fn given(&self, _of: &Type, _name: &str, _gives: &Type) -> Type {
+        Type::Unknown
+    }
+
+    /// Whether a member it has no declaration of is its own all the same. If not, it can be one
+    /// of what it points to.
+    fn has_own(&self, _of: &Type, _name: &str) -> bool {
+        true
+    }
+
+    /// Whether a module of the project nearly always has a name that isn't found in it from
+    /// outside, as with Rust's `pub use http::Request`. If not, it isn't known.
+    fn passes_on(&self) -> bool {
+        false
+    }
 }
 
 /// The library of a language, if types are followed through its imports.
