@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::followed::Follow;
 use crate::graph::{ContractKind, EdgeKind, MethodShape, NodeKind};
-use crate::receivers::Fact;
+use crate::receivers::{Fact, Says, Value, Written};
 use crate::typed::{ExpressionId, FileDeclarations};
-use crate::visible::Use;
+use crate::visible::{Place, Use};
 
 /// A parsed source file: the tree-sitter tree plus what produced it. `impact-core`
 /// depends on the generic `tree-sitter` crate (parsing infrastructure, language-agnostic)
@@ -155,6 +155,41 @@ pub enum RefTarget {
     /// What a declaration says about types, for such a language (see `receivers`). Not a use
     /// of anything: its reference is an `EdgeKind::HasType` one, with the declared name.
     Fact(Box<Fact>),
+}
+
+impl RefTarget {
+    /// The same without the expressions and types in it, for those nested too deeply to be
+    /// kept: a call at the end of a hundred others. It is then a use of something unknown.
+    pub(crate) fn without_expressions(&self) -> Self {
+        match self {
+            RefTarget::Follow(used) => RefTarget::Follow(Box::new(Follow {
+                of: Value::Unknown,
+                ..(**used).clone()
+            })),
+            RefTarget::Visible(used) => {
+                let place = match &used.place {
+                    Place::On {
+                        is_builtin: true, ..
+                    } => Place::Builtin,
+                    Place::On { .. } => Place::Unknown,
+                    place => place.clone(),
+                };
+                RefTarget::Visible(Use {
+                    place,
+                    handed: None,
+                    ..used.clone()
+                })
+            }
+            RefTarget::Fact(fact) => RefTarget::Fact(Box::new(Fact {
+                says: match &fact.says {
+                    Says::Gives(..) | Says::Holds(_) => Says::Holds(Value::Unknown),
+                    _ => Says::Means(Written::Unknown),
+                },
+                ..(**fact).clone()
+            })),
+            other => other.clone(),
+        }
+    }
 }
 
 /// A reference found in one file, before the linker resolves it into a graph `Edge`.

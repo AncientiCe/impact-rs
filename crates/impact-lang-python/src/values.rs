@@ -22,6 +22,23 @@ pub(crate) enum Parts {
     Each(Vec<Parts>),
 }
 
+/// How many calls behind each other are followed. The index couldn't hold many more.
+const MAX_CHAIN: usize = 32;
+
+/// Whether `call` is at the end of more calls than that: `one().two().three()`.
+fn is_long_chain(call: Node) -> bool {
+    let mut calls = 0;
+    let mut next = Some(call);
+    while let Some(node) = next {
+        calls += usize::from(node.kind() == "call");
+        if calls > MAX_CHAIN {
+            return true;
+        }
+        next = node.child(0);
+    }
+    false
+}
+
 impl<'a> Reader<'a> {
     pub(crate) fn text(&self, node: Node) -> &'a str {
         node.utf8_text(self.source).unwrap_or_default()
@@ -31,6 +48,7 @@ impl<'a> Reader<'a> {
         match node.kind() {
             "identifier" => self.name(node, flow),
             "attribute" => self.attribute(node, flow),
+            "call" if is_long_chain(node) => Value::Unknown,
             "call" => self.call(node, flow),
             "subscript" => self.subscript(node, flow),
             "parenthesized_expression" | "await" | "expression_list" => {

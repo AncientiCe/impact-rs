@@ -22,17 +22,37 @@ const SCHEMA_VERSION: i32 = 11;
 /// unchanged file skipped and its stale symbols in place until someone ran `--force`.
 const EXTRACTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Per-project SQLite-backed cache of the last-indexed graph, keyed by file content hash
-/// so unchanged files can skip re-parsing on the next index run.
 /// What the indexer reads out of one file.
 pub struct IndexedFile {
     pub file: String,
     pub content_hash: String,
     pub nodes: Vec<Node>,
-    pub refs: Vec<RefDecl>,
+    pub refs: Vec<StoredRef>,
     pub contract_refs: Vec<ContractRef>,
 }
 
+/// A reference the way the cache keeps it. Making one follows its target as deep as the code
+/// is nested, for which not every thread has the stack.
+pub struct StoredRef {
+    from_qualified_path: String,
+    to_name: String,
+    kind: String,
+    to_target: String,
+}
+
+impl StoredRef {
+    pub fn new(r: RefDecl) -> Result<Self> {
+        Ok(Self {
+            kind: serde_json::to_string(&r.kind)?,
+            to_target: target_json(&r.to_target)?,
+            from_qualified_path: r.from_qualified_path,
+            to_name: r.to_name,
+        })
+    }
+}
+
+/// Per-project SQLite-backed cache of the last-indexed graph, keyed by file content hash
+/// so unchanged files can skip re-parsing on the next index run.
 pub struct Cache {
     conn: Connection,
 }
@@ -244,14 +264,12 @@ impl Cache {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for r in &indexed.refs {
-                let kind_json = serde_json::to_string(&r.kind)?;
-                let target_json = serde_json::to_string(&r.to_target)?;
                 insert.execute(params![
                     file,
                     r.from_qualified_path,
                     r.to_name,
-                    kind_json,
-                    target_json
+                    r.kind,
+                    r.to_target
                 ])?;
             }
             tx.prepare_cached("DELETE FROM contract_refs WHERE file = ?1")?
@@ -461,6 +479,30 @@ impl Cache {
         }
 
         Ok(graph)
+    }
+}
+
+/// How deeply JSON can be nested for `serde_json` to read it back.
+const MAX_NESTING: usize = 127;
+
+fn target_json(target: &RefTarget) -> Result<String> {
+    let json = serde_json::to_string(target)?;
+    // Brackets in strings only make it look deeper.
+    let mut depth = 0usize;
+    let mut deepest = 0;
+    for byte in json.bytes() {
+        match byte {
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    match deepest > MAX_NESTING {
+        true => Ok(serde_json::to_string(&target.without_expressions())?),
+        false => Ok(json),
     }
 }
 

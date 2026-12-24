@@ -8,7 +8,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 
 use crate::adapter::{LanguageAdapter, PackageDecl};
-use crate::cache::{Cache, IndexedFile};
+use crate::cache::{Cache, IndexedFile, StoredRef};
 use crate::graph::{ContractKind, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -105,7 +105,7 @@ const FILES_AT_ONCE: usize = 512;
 
 /// Adapters go down into the syntax tree function by function, and generated code can be
 /// nested deeply.
-const READER_STACK: usize = 16 * 1024 * 1024;
+const READER_STACK: usize = 64 * 1024 * 1024;
 
 /// A file that is to be indexed.
 struct Claimed<'a> {
@@ -368,11 +368,12 @@ impl<'a> Indexer<'a> {
             is_abstract: decl.is_abstract,
             method: decl.method,
         });
+        let refs = adapter.extract_references(&ast).into_iter();
         Ok(Some(IndexedFile {
             file: file.clone(),
             content_hash,
             nodes: nodes.collect(),
-            refs: adapter.extract_references(&ast),
+            refs: refs.map(StoredRef::new).collect::<Result<_>>()?,
             contract_refs: adapter.extract_contract_refs(&ast),
         }))
     }

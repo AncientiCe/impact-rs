@@ -58,7 +58,7 @@ pub enum Written {
     /// Whatever type a call asks for that is one of these.
     AnyOf(Box<Written>),
     /// Type parameter number so and so of the function itself, for a language whose calls can
-    /// say what it stands for (see `Value::With`).
+    /// say what it stands for (see `Value::With`), or of another name for a type.
     Parameter(usize),
 }
 

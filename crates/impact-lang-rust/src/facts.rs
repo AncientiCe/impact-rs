@@ -239,16 +239,10 @@ impl<'a> Facts<'a> {
     }
 
     /// What another name for a type means. In `type Outcome<T> = Result<T, Broken>` the type
-    /// is made with what the name is given.
+    /// is made with what the name is given, and `type Request<T = Body>` nearly always is one
+    /// of a `Body`.
     fn alias(&self, item: Node<'a>, of: Node<'a>) -> Written {
         let own = self.types.names_of(item);
-        let given = of.child_by_field_name("type_arguments").map(named_children);
-        let given = given
-            .into_iter()
-            .flatten()
-            .filter(|a| a.kind() != "lifetime");
-        let given: Vec<&str> = given.map(|a| self.types.text(a)).collect();
-        let is_handed_on = !own.is_empty() && given.iter().zip(&own).all(|(a, b)| a == b);
         let mut parameters = self.types.parameters(item, View::Outside).to_vec();
         let ordinary = |name: &str| {
             let list = item.child_by_field_name("type_parameters");
@@ -256,22 +250,15 @@ impl<'a> Facts<'a> {
             let own = list.find(|p| field_text(*p, "name", self.types.source) == Some(name))?;
             own.child_by_field_name("default_type")
         };
-        let mut has_ordinary = false;
         for (name, stands_for) in &mut parameters {
-            if own.contains(name) {
-                *stands_for = Written::Unknown;
-                if let Some(of) = ordinary(name) {
-                    has_ordinary = true;
-                    *stands_for = self.types.here(of, View::Outside);
-                }
+            if let Some(at) = own.iter().position(|own| own == name) {
+                *stands_for = match ordinary(name) {
+                    Some(of) => self.types.here(of, View::Outside),
+                    None => Written::Parameter(at),
+                };
             }
         }
-        let of = self.types.written(of, &parameters);
-        // `type Request<T = Body>` nearly always is one of a `Body`.
-        match is_handed_on && !has_ordinary && given.len() >= own.len() {
-            true => without_arguments(of),
-            false => of,
-        }
+        self.types.written(of, &parameters)
     }
 
     /// Notes the fields in `body`, with `case` in front of their names, and gives what they

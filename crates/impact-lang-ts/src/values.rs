@@ -906,6 +906,10 @@ fn is_too_much(value: &Value) -> bool {
             Value::OneOf(all) => stack.extend(all.iter().map(|one| (one, level + 2))),
             Value::Parts(parts) => stack.extend(parts.iter().map(|(_, part)| (part, level + 3))),
             Value::Given { to, .. } | Value::Wanted { to, .. } => stack.push((to, level + 2)),
+            Value::Made(_, all) => stack.extend(all.iter().map(|v| (v, level + 3))),
+            Value::Handing { call, gives } => {
+                stack.extend([(&**call, level + 2), (&**gives, level + 2)])
+            }
         }
     }
     false

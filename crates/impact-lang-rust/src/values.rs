@@ -1,6 +1,7 @@
 //! What an expression is made of, for the linker to find its type (see
 //! `impact_core::receivers`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -18,6 +19,23 @@ use crate::{field_text, join_path};
 
 /// How large what a variable is set to can get before it isn't followed any further.
 const MAX_SIZE: usize = 160;
+
+/// How many calls behind each other are followed. The index couldn't hold many more.
+const MAX_CHAIN: usize = 32;
+
+/// Whether `call` is at the end of more calls than that: `one().two().three()`.
+fn is_long_chain(call: Node) -> bool {
+    let mut calls = 0;
+    let mut next = Some(call);
+    while let Some(node) = next {
+        calls += usize::from(node.kind() == "call_expression");
+        if calls > MAX_CHAIN {
+            return true;
+        }
+        next = node.child(0);
+    }
+    false
+}
 
 /// The same for what a call is given, which most functions give nothing of.
 const MAX_GIVEN: usize = 40;
@@ -38,6 +56,10 @@ pub(crate) struct Values<'a> {
     pub(crate) types: Types<'a>,
     opened: &'a Opened,
     locals: HashMap<&'a str, Vec<Local>>,
+    /// Whether all variables are known.
+    is_read: bool,
+    /// What the expressions of each node are, from then on.
+    known: RefCell<HashMap<usize, Value>>,
 }
 
 fn library(name: &str) -> Value {
@@ -155,8 +177,11 @@ impl<'a> Values<'a> {
             types: Types::new(opened.source.as_bytes(), names),
             opened,
             locals: HashMap::new(),
+            is_read: false,
+            known: RefCell::new(HashMap::new()),
         };
         values.read(opened.tree.root_node());
+        values.is_read = true;
         values
     }
 
@@ -557,6 +582,18 @@ impl<'a> Values<'a> {
     }
 
     pub(crate) fn value(&self, node: Node<'a>) -> Value {
+        if !self.is_read {
+            return self.worked_out(node);
+        }
+        if let Some(known) = self.known.borrow().get(&node.id()) {
+            return known.clone();
+        }
+        let found = self.worked_out(node);
+        self.known.borrow_mut().insert(node.id(), found.clone());
+        found
+    }
+
+    fn worked_out(&self, node: Node<'a>) -> Value {
         let field = |name: &str| node.child_by_field_name(name);
         let inner = |of: Option<Node<'a>>| of.map_or(Value::Unknown, |of| self.value(of));
         let children = || named_children(node);
@@ -568,6 +605,7 @@ impl<'a> Values<'a> {
                 Some(name) => member(inner(field("value")), name),
                 None => Value::Unknown,
             },
+            "call_expression" if is_long_chain(node) => Value::Unknown,
             "call_expression" => self.call(node),
             "reference_expression" => inner(field("value")),
             "parenthesized_expression" => inner(children().first().copied()),
