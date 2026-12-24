@@ -4,22 +4,33 @@
 
 ## Results
 
-impact 0.13.0, 200 functions per project, seed 2026, measured on Windows on 2026-12-23:
+Python, TypeScript and Rust, 200 functions per project, seed 73409, measured on Windows on 2026-12-24:
 
-| Project | Callers found | `exact` right | `probable` right | `heuristic` right |
-|---|---|---|---|---|
-| httpx | 98% (466/477) | 99% (357/359) | 84% (65/77) | 6% (44/797) |
-| Flask | 97% (427/439) | 99% (349/351) | 33% (44/134) | 5% (34/631) |
-| Hono | 95% (1268/1341) | 98% (1096/1121) | 57% (56/98) | 5% (101/1960) |
-| Zod | 97% (2171/2231) | 94% (1791/1897) | 96% (26/27) | 8% (302/3712) |
-| ripgrep | 97% (459/472) | 96% (318/330) | 96% (24/25) | 12% (117/1016) |
-| axum | 99% (595/604) | 89% (221/247) | 67% (32/48) | 11% (342/2996) |
+| Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|
+| httpx | both | 97% (477/494) | 97% (426/439) | 35% (7/20) | 6% (44/775) |
+| Flask | both | 98% (489/499) | 100% (417/418) | 19% (44/235) | 4% (28/639) |
+| Hono | both | 94% (2457/2617) | 100% (2119/2123) | 32% (17/53) | 15% (323/2215) |
+| Zod | both | 96% (1526/1583) | 94% (1203/1281) | 34% (17/50) | 8% (284/3756) |
+| ripgrep | 0.13.0 | 98% (390/398) | 99% (207/210) | 89% (51/57) | 10% (132/1331) |
+| | 0.14.0 | 98% (322/328) | 96% (255/267) | 68% (26/38) | 5% (41/882) |
+| axum | 0.13.0 | 99% (729/735) | 99% (550/553) | 91% (30/33) | 8% (149/1889) |
+| | 0.14.0 | 99% (324/328) | 97% (219/225) | 92% (33/36) | 3% (72/2295) |
 
 "Callers found" counts every confidence tier. "Right" is the share of the callers listed in a tier that the language server confirms.
 
-19 of axum's 26 wrong `exact` results are callers of `Body::from`, which has one implementation per source type. `impact` 0.13.0 treats them as one function. Later versions don't.
+0.13.0 and 0.14.0 index the Python and TypeScript projects the same. They index different functions in the Rust ones, so their samples differ. On all the functions there (which include the ones the changes were made on), ripgrep has the same mistakes in both versions and axum has fewer in 0.14.0:
 
-Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" is the code after 0.13.0:
+| Project | Version | Functions | Callers found | `exact` right | `probable` right | `heuristic` right |
+|---|---|---|---|---|---|---|
+| ripgrep | 0.13.0 | 2241 | 99% (5069/5139) | 97% (3136/3222) | 79% (379/479) | 11% (1554/14123) |
+| | 0.14.0 | 2245 | 99% (5069/5139) | 97% (3189/3275) | 79% (362/461) | 11% (1518/13891) |
+| axum | 0.13.0 | 1123 | 98% (2295/2337) | 97% (1347/1391) | 58% (135/234) | 6% (813/14740) |
+| | 0.14.0 | 1140 | 99% (2311/2340) | 99% (1357/1374) | 57% (139/246) | 5% (815/15239) |
+
+Most of the wrong `exact` results in three samples are callers the language server doesn't see: 68 of Zod's 78 are in packages that import `zod` by name, which needs its npm dependencies installed, 11 of httpx's 13 call its `main`, which it imports inside a `try`, and 11 of ripgrep's 12 are Unix-only tests, measured on Windows.
+
+Go, 200 functions per project (chi has 133), seed 90125, measured in Docker on 2026-12-23. "Now" here and below is the code released as 0.14.0:
 
 | Project | Version | Callers found | `exact` right | `probable` right | `heuristic` right |
 |---|---|---|---|---|---|
@@ -131,7 +142,7 @@ Each other project takes up to about a minute. `--show` prints missed callers an
 - Imports, comments and declarations of the same name (an override, an overload) are not callers.
 - Python's `__init__` is left out, because Pyright doesn't list the places that construct a class.
 - Functions written inside a `macro_rules!` are left out, because rust-analyzer lists no references to them. (0.13.0 doesn't index any.)
-- For Hono and Zod, methods that override or are overridden are left out (19 and 36 here), because the TypeScript server answers for all of them at once.
+- For Hono and Zod, methods that override or are overridden are left out (16 and 31 here), because the TypeScript server answers for all of them at once.
 - For Go, methods that implement an interface's method, and those of an interface something implements, are left out (between 6 and 127 per project here), because `gopls` answers for all of them at once.
 - For Kotlin, methods that override or are overridden are left out (between 119 and 125 per project here), because the Kotlin server counts a call of an override as a call of the overridden method.
 - Callers of Kotlin code in Java files are left out, because `impact` doesn't read Java.
@@ -142,4 +153,4 @@ Each other project takes up to about a minute. `--show` prints missed callers an
 - Callers in chi's `_examples/` are not checked, because `gopls` doesn't load it. Functions only built with a tag that isn't set are left out.
 - Callers in axum's `examples/` and `axum-macros/tests/` are not checked, because rust-analyzer doesn't load them.
 
-The language server isn't always right. rust-analyzer skips code for other platforms, so callers in ripgrep's Unix-only tests count as wrong here. `gopls`, `clangd` and `sourcekit-lsp` do the same with files or code for other platforms and build settings. The projects' npm dependencies aren't installed, which hides some references from the TypeScript server. All of these count against `impact`.
+The language server isn't always right. rust-analyzer skips code for other platforms, so callers in ripgrep's Unix-only tests count as wrong here. `gopls`, `clangd` and `sourcekit-lsp` do the same with files or code for other platforms and build settings. The projects' npm dependencies aren't installed, which hides some references from the TypeScript server. The script also stops that server from fetching type packages by itself, because they arrived while it answered and gave Zod other results from one run to the next. All of these count against `impact`.

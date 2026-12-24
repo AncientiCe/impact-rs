@@ -103,6 +103,9 @@ class LanguageServer:
             }
         if name == "sourcekit-lsp":
             options = {"backgroundIndexing": False}  # `prepare` has built the index.
+        if name == "typescript":
+            # It would fetch type packages while it answers, which changes the answers.
+            options = {"disableAutomaticTypingAcquisition": True}
         self.quiescent = False
         self.indexed = False
         self.imported = False
