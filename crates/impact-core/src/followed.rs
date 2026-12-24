@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::{RefDecl, RefTarget};
 use crate::graph::{Confidence, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
-use crate::linker::without_variant;
+use crate::linker::{without_variant, CONSTRUCTORS};
 use crate::receivers::library;
 use crate::receivers::{Fact, Modules, Receivers, Says, Type, Value, Written};
 
@@ -194,14 +194,38 @@ impl<'g> Followed<'g> {
                 of
             }
         };
-        let mut found = self.on(&of, used)?;
+        let mut found = match (&used.of, &of) {
+            (Value::Base, Type::All(extended)) => self.first_of(extended, used)?,
+            _ => self.on(&of, used)?,
+        };
         let mut seen = HashSet::new();
         found.retain(|(id, _)| seen.insert(id.clone()));
+        if used.of.is_supposed() {
+            for (_, confidence) in &mut found {
+                *confidence = confidence.weaker(Confidence::Probable);
+            }
+        }
         Some(found)
     }
 
+    /// The member as the first of `extended` that has it. Nothing else runs instead of what
+    /// `super` asks for.
+    fn first_of(&self, extended: &[Type], used: &Follow) -> Option<Vec<(NodeId, Confidence)>> {
+        let own = extended.iter().find_map(|of| match of {
+            Type::Named { path, .. } => {
+                Some(self.at(path, used)).filter(|members| !members.is_empty())
+            }
+            _ => None,
+        });
+        let is_known = !extended.is_empty() && !extended.contains(&Type::Unknown);
+        let own = own.or(is_known.then(Vec::new))?;
+        let confidence = graded(own.len());
+        let found = own.into_iter().map(|n| (n.id.clone(), confidence));
+        Some(found.collect())
+    }
+
     fn on(&self, of: &Type, used: &Follow) -> Option<Vec<(NodeId, Confidence)>> {
-        let path = match of {
+        let (path, is_declared) = match of {
             Type::Unknown => return None,
             Type::Itself(of) | Type::Pointer(of) => return self.on(of, used),
             Type::Tuple(_) | Type::Function(..) => return Some(Vec::new()),
@@ -212,9 +236,13 @@ impl<'g> Followed<'g> {
                 return (is_known || !found.is_empty()).then_some(found);
             }
             Type::OneOf(all) => {
-                let each = all.iter().map(|of| self.on(of, used));
-                let mut each: Vec<Vec<_>> = each.collect::<Option<_>>()?;
+                let known: Vec<_> = all.iter().map(|of| self.on(of, used)).collect();
+                let is_known = known.iter().all(Option::is_some);
+                let mut each: Vec<Vec<_>> = known.into_iter().flatten().collect();
                 each.retain(|found| !found.is_empty());
+                if each.is_empty() && !is_known {
+                    return None;
+                }
                 // If only one of them has such a member, it is that one.
                 let is_one = each.len() == 1;
                 let weaker = |(id, confidence): (NodeId, Confidence)| match is_one {
@@ -223,11 +251,12 @@ impl<'g> Followed<'g> {
                 };
                 return Some(each.into_iter().flatten().map(weaker).collect());
             }
-            Type::Named { path, .. } => path,
+            Type::Named {
+                path, is_declared, ..
+            } => (path, *is_declared),
         };
-        let own = self
-            .receivers
-            .with_extended(of)
+        let extended = self.receivers.with_extended(of);
+        let own = extended
             .iter()
             .filter_map(|t| match t {
                 Type::Named { path, .. } => Some(self.at(path, used)),
@@ -235,11 +264,13 @@ impl<'g> Followed<'g> {
             })
             .find(|own| !own.is_empty())
             .unwrap_or_default();
-        let instead = self.instead(path, used);
-        let confidence = match own.len() {
-            1 => Confidence::Exact,
-            _ => Confidence::Probable,
+        // Every type of the project that is an `Iterable` says nothing about this one.
+        let can_differ = is_declared && !CONSTRUCTORS.contains(&used.member.as_str());
+        let instead = match can_differ {
+            true => self.instead(path, used),
+            false => Vec::new(),
         };
+        let confidence = graded(own.len());
         let mut found: Vec<_> = own
             .into_iter()
             .map(|n| (n.id.clone(), confidence))
@@ -252,6 +283,9 @@ impl<'g> Followed<'g> {
         if found.is_empty() {
             let every = self.at(EVERY, used).into_iter();
             found.extend(every.map(|n| (n.id.clone(), Confidence::Probable)));
+        }
+        if found.is_empty() && extended.contains(&Type::Unknown) {
+            return None;
         }
         Some(found)
     }
@@ -303,5 +337,12 @@ impl<'g> Followed<'g> {
             }
         }
         found
+    }
+}
+
+fn graded(count: usize) -> Confidence {
+    match count {
+        1 => Confidence::Exact,
+        _ => Confidence::Probable,
     }
 }

@@ -141,7 +141,7 @@ const MAX_REEXPORT_STEPS: usize = 32;
 
 /// The method names that build an instance. A class that declares none still has one, so a
 /// construction that finds none is not a call to some other class's.
-const CONSTRUCTORS: &[&str] = &["constructor", "__init__"];
+pub(crate) const CONSTRUCTORS: &[&str] = &["constructor", "__init__"];
 
 /// The re-exports found among a project's references, indexed by each segment of the
 /// barrel's path so an import's lookup only scans barrels that could be its target.
@@ -1441,13 +1441,22 @@ impl<'g> Located<'g> {
         let resolver = self.scopes.get(language, package, true);
         // Code is inside its own module, whose private names it sees.
         let inside = format!("{from}::{MODULE_SCOPE}");
-        if let Some(path) = resolver.locate(&inside, module, name) {
-            return Some(format!("::{}", without_variant(path)));
-        }
         let path = match module.is_empty() {
             true => name.to_string(),
             false => format!("{module}::{name}"),
         };
+        if let Some(found) = resolver.locate(&inside, module, name) {
+            // Something deeper down that has the name of a module isn't what is meant.
+            let is_module = || {
+                !resolver
+                    .at_path(&format!("{path}::{MODULE_SCOPE}"))
+                    .is_empty()
+            };
+            if found != path && is_module() {
+                return None;
+            }
+            return Some(format!("::{}", without_variant(found)));
+        }
         let paths = [path, format!("{module}::index::{name}")];
         let told = paths.into_iter().find(|path| self.told.contains(path));
         told.map(|path| format!("::{path}"))
@@ -1463,6 +1472,24 @@ impl Modules for Located<'_> {
         let found = self.look(from, module, name);
         self.known.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    fn is_own(&self, from: &str, module: &str) -> bool {
+        let Some((language, package)) = self.around.get(from).copied() else {
+            return false;
+        };
+        let rewritten = package.and_then(|p| self.scopes.packages.rewrite_module(p, module));
+        let mut module = rewritten.as_deref().unwrap_or(module);
+        let resolver = self.scopes.get(language, package, true);
+        loop {
+            if module.is_empty() || !resolver.module_scope(module).is_empty() {
+                return true;
+            }
+            match module.rsplit_once("::") {
+                Some((outer, _)) => module = outer,
+                None => return false,
+            }
+        }
     }
 }
 

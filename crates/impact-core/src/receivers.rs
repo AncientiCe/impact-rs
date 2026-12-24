@@ -53,6 +53,8 @@ pub enum Written {
     All(Vec<Written>),
     /// Whatever type a call asks for that is one of these.
     AnyOf(Box<Written>),
+    /// `Cart | Order`: one of these.
+    OneOf(Vec<Written>),
 }
 
 /// An expression, as far as its type can depend on it.
@@ -86,12 +88,16 @@ pub enum Value {
     Element(Box<Value>),
     /// One of the things it is made of, or that a function is given.
     Part(Box<Value>, usize),
+    /// This by the convention of a tool, and not because the language says so.
+    Supposed(Box<Value>),
     /// What the case of an enum of this type carries.
     Payload(Box<Value>, String, usize),
     /// Some of them: `[row, other]`.
     List(Box<Value>),
     /// The first of the two whose type is known.
     Either(Box<Value>, Box<Value>),
+    /// One of these. Which one can't be told.
+    OneOf(Vec<Value>),
     /// What a closure is given that a call hands on.
     Given {
         /// What is called.
@@ -109,6 +115,36 @@ pub enum Value {
         given: Vec<Given>,
         argument: usize,
     },
+}
+
+impl Value {
+    /// Whether following it goes by something that is only supposed.
+    pub(crate) fn is_supposed(&self) -> bool {
+        match self {
+            Value::Supposed(_) => true,
+            Value::Member(of, _)
+            | Value::Call(of, _)
+            | Value::Index(of, _)
+            | Value::Target(of)
+            | Value::Pointed(of)
+            | Value::Pointer(of)
+            | Value::Element(of)
+            | Value::Part(of, _)
+            | Value::Payload(of, ..)
+            | Value::List(of)
+            | Value::Given { to: of, .. }
+            | Value::Wanted { to: of, .. } => of.is_supposed(),
+            Value::Either(one, other) => one.is_supposed() || other.is_supposed(),
+            Value::OneOf(all) => all.iter().any(Value::is_supposed),
+            Value::Unknown
+            | Value::Of(_)
+            | Value::Type(_)
+            | Value::Name(_)
+            | Value::In(..)
+            | Value::Own
+            | Value::Base => false,
+        }
+    }
 }
 
 /// What a declaration says about types. The reference carrying it has the declared name.
@@ -179,10 +215,23 @@ impl Type {
         }
     }
 
+    /// One of these, where one that isn't known still means that it can be anything.
+    fn choice(types: Vec<Type>) -> Self {
+        let is_known = !types.contains(&Type::Unknown);
+        match Type::one_of(types) {
+            Type::Unknown => Type::Unknown,
+            known if is_known => known,
+            known => Type::All(vec![known, Type::Unknown]),
+        }
+    }
+
     /// What `next` makes of this, or of each it can be.
-    fn then(&self, next: impl Fn(&Type) -> Type) -> Type {
+    fn then(&self, next: &dyn Fn(&Type) -> Type) -> Type {
         match self {
             Type::OneOf(types) => Type::one_of(types.iter().map(next)),
+            Type::All(all) => all
+                .iter()
+                .fold(Type::Unknown, |found, of| found.or(|| of.then(&next))),
             one => next(one),
         }
     }
@@ -260,6 +309,9 @@ pub(crate) trait Modules {
     /// The path, with `::` in front, of what `module` has under `name` for the code of the
     /// module `from`. `None` if it isn't the project's.
     fn locate(&self, from: &str, module: &str, name: &str) -> Option<String>;
+
+    /// Whether `module`, or one it is inside, is the project's.
+    fn is_own(&self, from: &str, module: &str) -> bool;
 }
 
 impl<'g> Receivers<'g> {
@@ -296,10 +348,12 @@ impl<'g> Receivers<'g> {
             modules.locate(scope.module, module, name)
         });
         let Some(path) = path else {
-            let outside = Type::outside(name, Vec::new());
+            let is_own = |imported: Imported| imported.modules.is_own(scope.module, module);
             return match given {
+                // A module, or something that isn't indexed.
+                None if self.imported.is_some_and(is_own) => Type::Unknown,
+                None => itself(Type::outside(name, Vec::new())),
                 Some(_) => Type::Unknown,
-                None => itself(outside),
             };
         };
         if self.is_type(&path) {
@@ -420,7 +474,11 @@ impl<'g> Receivers<'g> {
             Value::Base => {
                 let own = self.own(scope);
                 let mut extended = self.with_extended(&own).into_iter().skip(1);
-                extended.next().unwrap_or(Type::Unknown)
+                match self.imported {
+                    // The next of them that has the member, whichever that is.
+                    Some(_) => Type::All(extended.collect()),
+                    None => extended.next().unwrap_or(Type::Unknown),
+                }
             }
             Value::Name(name) => self.name(name, None, scope, depth),
             Value::In(module, name) => self.located(module, name, None, scope, depth),
@@ -465,6 +523,7 @@ impl<'g> Receivers<'g> {
                 let of = self.value(of, scope, depth);
                 part(&of, *at)
             }
+            Value::Supposed(of) => self.value(of, scope, depth),
             Value::Payload(of, case, at) => {
                 let of = self.value(of, scope, depth).target();
                 let cases = self.members(&of, case);
@@ -490,6 +549,9 @@ impl<'g> Receivers<'g> {
             Value::Either(first, second) => self
                 .value(first, scope, depth)
                 .or(|| self.value(second, scope, depth)),
+            Value::OneOf(all) => {
+                Type::choice(all.iter().map(|v| self.value(v, scope, depth)).collect())
+            }
             Value::Given {
                 to,
                 given,
@@ -590,20 +652,18 @@ impl<'g> Receivers<'g> {
                 }
             }
             Written::In(module, name, arguments) => {
-                match self.located(module, name, None, scope, depth) {
-                    Type::Itself(of) => match *of {
-                        Type::Named {
-                            path,
-                            is_declared,
-                            arguments: own,
-                        } => Type::Named {
-                            path,
-                            is_declared,
-                            arguments: if own.is_empty() { each(arguments) } else { own },
-                        },
-                        other => other,
+                let found = something(self.located(module, name, None, scope, depth));
+                match found {
+                    Type::Named {
+                        path,
+                        is_declared,
+                        arguments: own,
+                    } => Type::Named {
+                        path,
+                        is_declared,
+                        arguments: if own.is_empty() { each(arguments) } else { own },
                     },
-                    _ => Type::Unknown,
+                    other => other,
                 }
             }
             Written::Tuple(parts) => Type::Tuple(
@@ -620,6 +680,7 @@ impl<'g> Receivers<'g> {
                 of => Type::Pointer(Box::new(of)),
             },
             Written::All(all) => Type::All(each(all)),
+            Written::OneOf(all) => Type::choice(each(all)),
             // The members of the library's own `Decodable` aren't all that a `Row` has.
             Written::AnyOf(of) => match self.written(of, scope, depth) {
                 Type::Named {
@@ -895,7 +956,7 @@ impl<'g> Receivers<'g> {
             return Type::Unknown;
         }
         match of {
-            Type::OneOf(_) => of.then(|of| self.member(of, name, given, depth)),
+            Type::OneOf(_) => of.then(&|of| self.member(of, name, given, depth)),
             Type::Unknown | Type::Function(..) => Type::Unknown,
             Type::Pointer(of) => self.member(of, name, given, depth),
             Type::All(all) => all.iter().fold(Type::Unknown, |found, of| {
@@ -957,8 +1018,11 @@ impl<'g> Receivers<'g> {
             match (&fact.says, given) {
                 (Says::Holds(value), None) => types.push(self.value(value, *scope, depth + 1)),
                 (Says::Holds(value), Some(_)) => {
-                    if let Type::Function(_, gives) = self.value(value, *scope, depth + 1) {
-                        types.push(*gives);
+                    match self.value(value, *scope, depth + 1) {
+                        Type::Function(_, gives) => types.push(*gives),
+                        // Another name for a type.
+                        Type::Itself(made) if self.imported.is_some() => types.push(*made),
+                        _ => {}
                     }
                 }
                 (Says::Gives(takes, value), Some(given)) if places(takes, given).is_some() => {
@@ -1037,6 +1101,9 @@ impl<'g> Receivers<'g> {
                 let of = self.value(of, scope, depth);
                 self.member(&of, name, Some(given), depth)
             }
+            Value::Either(first, second) => self
+                .call(first, given, scope, depth)
+                .or(|| self.call(second, given, scope, depth)),
             _ => match self.value(callee, scope, depth) {
                 Type::Itself(made) => *made,
                 Type::Function(_, gives) => *gives,
@@ -1206,7 +1273,7 @@ impl<'g> Receivers<'g> {
 
     fn index(&self, of: &Type, given: &[Given], depth: usize) -> Type {
         match of {
-            Type::OneOf(_) => of.then(|of| self.index(of, given, depth)),
+            Type::OneOf(_) | Type::All(_) => of.then(&|of| self.index(of, given, depth)),
             Type::Pointer(of) => (**of).clone(),
             Type::Named {
                 path, is_declared, ..
@@ -1218,7 +1285,7 @@ impl<'g> Receivers<'g> {
                     return own;
                 }
                 if let Some(imported) = self.imported {
-                    return own.or(|| imported.library.index(of));
+                    return own.or(|| self.outside(of, &|of| imported.library.index(of)));
                 }
                 let element = match is_map(path) {
                     true => of.argument(1),
@@ -1233,7 +1300,7 @@ impl<'g> Receivers<'g> {
     /// What a pointer, or something that acts like one, points to.
     fn target(&self, of: Type, operator: &str, depth: usize) -> Type {
         match &of {
-            Type::OneOf(_) => of.then(|of| self.target(of.clone(), operator, depth)),
+            Type::OneOf(_) => of.then(&|of| self.target(of.clone(), operator, depth)),
             Type::Pointer(inner) => (**inner).clone(),
             Type::Named {
                 path, is_declared, ..
@@ -1263,7 +1330,7 @@ impl<'g> Receivers<'g> {
             return Type::Unknown;
         }
         match of {
-            Type::OneOf(_) => of.then(|of| self.element(of, depth)),
+            Type::OneOf(_) | Type::All(_) => of.then(&|of| self.element(of, depth)),
             Type::Pointer(of) => (**of).clone(),
             Type::Named {
                 path,
@@ -1280,7 +1347,7 @@ impl<'g> Receivers<'g> {
                     return self.target(begin, "operator*", depth);
                 }
                 if let Some(imported) = self.imported {
-                    return imported.library.element(of);
+                    return self.outside(of, &|of| imported.library.element(of));
                 }
                 match &arguments[..] {
                     _ if *is_declared => Type::Unknown,
@@ -1302,7 +1369,8 @@ impl<'g> Receivers<'g> {
     /// what the type was made with.
     fn library(&self, of: &Type, name: &str, given: Option<&[Given]>, depth: usize) -> Type {
         if let Some(imported) = self.imported {
-            return imported.library.member(of, name, given.is_some());
+            let member = |of: &Type| imported.library.member(of, name, given.is_some());
+            return self.outside(of, &member);
         }
         let Type::Named {
             path,
@@ -1362,6 +1430,13 @@ impl<'g> Receivers<'g> {
             }
             _ => Type::Unknown,
         }
+    }
+
+    /// What the library says about a type, or about the first of those it extends.
+    fn outside(&self, of: &Type, says: &dyn Fn(&Type) -> Type) -> Type {
+        self.with_extended(of)
+            .iter()
+            .fold(Type::Unknown, |found, of| found.or(|| says(of)))
     }
 
     /// Whether it has elements, known or not.
@@ -1460,7 +1535,7 @@ fn pair(key: Type, value: Type) -> Type {
 
 fn part(of: &Type, at: usize) -> Type {
     match of {
-        Type::OneOf(_) => of.then(|of| part(of, at)),
+        Type::OneOf(_) | Type::All(_) => of.then(&|of| part(of, at)),
         Type::Tuple(parts) => parts.get(at).map_or(Type::Unknown, |(_, t)| t.clone()),
         Type::Function(takes, _) => takes.get(at).cloned().unwrap_or(Type::Unknown),
         Type::Named { path, .. } if path == "pair" || path == "tuple" => of.argument(at),
@@ -1474,6 +1549,16 @@ fn itself(of: Type) -> Type {
         Type::Itself(_) => of,
         Type::OneOf(types) => Type::one_of(types.into_iter().map(itself)),
         of => Type::Itself(Box::new(of)),
+    }
+}
+
+/// What something of this type is, for one that is itself a type.
+fn something(of: Type) -> Type {
+    match of {
+        Type::Itself(of) => *of,
+        // Another name for one of several.
+        Type::OneOf(types) => Type::one_of(types.into_iter().map(something)),
+        _ => Type::Unknown,
     }
 }
 
