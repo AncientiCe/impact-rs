@@ -4,9 +4,7 @@
 //! different things.
 //!
 //! An adapter says where a name is used and what a call gives it (`Use`), and what each
-//! function takes and which type it belongs to (`MethodShape`). A type also has an
-//! `EdgeKind::HasType` reference to each of its members that isn't indexed because it only
-//! holds a value: `cart.rows` is no use of a function `rows`. And in C++, where a function's
+//! function takes and which type it belongs to (`MethodShape`). In C++, where a function's
 //! default values stand in the header and not where it is defined, whatever has such a
 //! declaration in it has an `EdgeKind::HasType` reference to the function, saying which
 //! parameters can be left out.
@@ -45,6 +43,9 @@ pub enum Place {
     Own(Vec<String>),
     /// The name of a type or a namespace: `Cart`, `shop::Cart`.
     Named(String),
+    /// Where only a field can be meant, of the first of these types that has it: C++'s
+    /// `Cart() : total(0)`.
+    Field(Vec<String>),
     /// Something of which the type can be found out.
     On {
         of: Box<Value>,
@@ -70,6 +71,10 @@ pub enum Given {
     /// Not in a call: a parameter that a declaration has a default value for.
     Omissible,
 }
+
+/// How many fields can share the name of what is read on something unknown for it to still
+/// lead to them.
+const MAX_GUESSED: usize = 3;
 
 /// What constructs a type: `Cart::init` in Swift, `Cart::Cart` in C++.
 fn constructs(owner: &str, name: &str) -> bool {
@@ -161,8 +166,8 @@ struct Names<'g> {
     bases: HashMap<&'g str, Vec<&'g str>>,
     /// The types extending those of a name.
     subtypes: HashMap<&'g str, Vec<&'g str>>,
-    /// Members that only hold a value, with the types that have them.
-    held: HashMap<&'g str, HashSet<&'g str>>,
+    /// Members that only hold a value: `cart.rows` is no use of a function `rows`.
+    held: HashMap<&'g str, Vec<Named<'g>>>,
     /// The parameters of functions of a name, in declarations with default values.
     declared: HashMap<&'g str, Vec<&'g [Given]>>,
     receivers: Receivers<'g>,
@@ -218,6 +223,10 @@ impl<'g> Visible<'g> {
             }
             let names = found.entry(node.language.as_str()).or_default();
             let named = Named { node, path };
+            if node.kind == NodeKind::Value {
+                names.held.entry(name).or_default().push(named);
+                continue;
+            }
             if named.is_type() {
                 let inside: Vec<&str> = named.inside().collect();
                 let inside = inside.join("::");
@@ -248,9 +257,7 @@ impl<'g> Visible<'g> {
             if r.kind == EdgeKind::HasType {
                 if let Some(takes) = &used.given {
                     names.declared.entry(&r.to_name).or_default().push(takes);
-                    continue;
                 }
-                names.held.entry(&r.to_name).or_default().insert(name);
                 continue;
             }
             names.bases.entry(name).or_default().push(&r.to_name);
@@ -282,6 +289,16 @@ impl<'g> Names<'g> {
                 .collect();
             for named in made {
                 let constructors = self.constructors(named.path, call);
+                // One that Swift makes up takes a value for each property.
+                if let (true, Some(call)) = (constructors.is_empty(), call) {
+                    let labels = call.given.iter().filter_map(|given| match given {
+                        Given::Argument(label) => Some(label),
+                        _ => None,
+                    });
+                    for set in labels.flat_map(|label| self.holding(named.path, label)) {
+                        found.push((set, Confidence::Exact));
+                    }
+                }
                 let confidence = sure_if_one(&constructors);
                 for constructor in constructors {
                     if found.iter().all(|(n, _)| n.node.id != constructor.node.id) {
@@ -337,8 +354,10 @@ impl<'g> Names<'g> {
         match &used.place {
             Place::Bare(types) | Place::Own(types) => {
                 for owner in types {
-                    if call.is_none() && self.holds(owner, name) {
+                    let held = self.holding(owner, name);
+                    if call.is_none() && !held.is_empty() {
                         add(beside_held(&all, owner), Confidence::Probable);
+                        add_held(held, add);
                         return;
                     }
                     let own = self.member(&all, owner, call, &mut HashSet::new());
@@ -348,6 +367,9 @@ impl<'g> Names<'g> {
                         add(own, confidence);
                         add(instead, Confidence::Probable);
                         return;
+                    }
+                    if !held.is_empty() {
+                        return add_held(held, add);
                     }
                 }
                 if matches!(used.place, Place::Bare(_)) {
@@ -360,8 +382,9 @@ impl<'g> Names<'g> {
             }
             Place::Named(owner) => {
                 let is_type = self.is_type(last_segment(owner));
-                if call.is_none() && self.holds(owner, name) {
-                    return;
+                let held = self.holding(owner, name);
+                if call.is_none() && !held.is_empty() {
+                    return add_held(held, add);
                 }
                 let own = match is_type {
                     true => self.member(&all, owner, call, &mut HashSet::new()),
@@ -376,10 +399,18 @@ impl<'g> Names<'g> {
                         false => by_name_alone(&own),
                     };
                     add(own, confidence);
+                } else if !held.is_empty() {
+                    add_held(held, add);
                 } else if !is_type && kind == EdgeKind::Calls && !constructs(owner, name) {
                     // Another name for a type, or a namespace a macro opens.
                     let any = self.fitting(all, call);
                     add(any, Confidence::Heuristic);
+                }
+            }
+            Place::Field(types) => {
+                let mut held = types.iter().map(|owner| self.holding(owner, name));
+                if let Some(held) = held.find(|held| !held.is_empty()) {
+                    add_held(held, add);
                 }
             }
             Place::On {
@@ -443,8 +474,10 @@ impl<'g> Names<'g> {
             } => (path, *is_declared),
         };
         let near: Vec<&Named> = all.iter().copied().filter(|n| n.can_be_in(path)).collect();
-        if call.is_none() && self.holds(path, name) {
+        let held = self.holding(path, name);
+        if call.is_none() && !held.is_empty() {
             add(beside_held(&near, path), Confidence::Probable);
+            add_held(held, add);
             return true;
         }
         let own = self.member(&near, path, call, &mut HashSet::new());
@@ -458,6 +491,10 @@ impl<'g> Names<'g> {
             };
             add(own, confidence);
             add(instead, Confidence::Probable);
+            return true;
+        }
+        if !held.is_empty() {
+            add_held(held, add);
             return true;
         }
         if self.receivers.has_member(path, name) {
@@ -481,7 +518,7 @@ impl<'g> Names<'g> {
 
     /// Adds the members `name` of every type.
     fn on_anything<'a>(
-        &self,
+        &'a self,
         name: &str,
         all: Vec<&'a Named<'g>>,
         call: Option<&Call>,
@@ -501,7 +538,11 @@ impl<'g> Names<'g> {
         if name == "init" && !is_telling {
             return;
         }
-        let is_held = call.is_none() && self.held.contains_key(name);
+        let held = self.held.get(name).filter(|_| call.is_none());
+        let is_held = held.is_some();
+        if let Some(held) = held.filter(|held| !is_builtin && held.len() <= MAX_GUESSED) {
+            add(held.iter().collect(), Confidence::Heuristic);
+        }
         let confidence = match is_builtin || is_held {
             true => Confidence::Heuristic,
             false => by_name_alone(&members).weaker(Confidence::Probable),
@@ -613,23 +654,29 @@ impl<'g> Names<'g> {
             .any(|takes| takes.len() == count && takes.get(at) == Some(&Given::Omissible))
     }
 
-    /// Whether `name` is a member of the type `owner`, or of one it extends, that only holds a
-    /// value.
-    fn holds(&self, owner: &str, name: &str) -> bool {
-        let Some(types) = self.held.get(name) else {
-            return false;
+    /// The members `name` of the type `owner`, or of one it extends, that only hold a value.
+    fn holding(&self, owner: &str, name: &str) -> Vec<&Named<'g>> {
+        let Some(all) = self.held.get(name) else {
+            return Vec::new();
         };
         let mut seen = HashSet::new();
         let mut stack = vec![last_segment(owner)];
-        while let Some(owner) = stack.pop() {
-            if types.contains(owner) {
-                return true;
+        while let Some(short) = stack.pop() {
+            let own = all.iter().filter(|n| n.owner() == Some(short));
+            let own: Vec<&Named> = own.collect();
+            if !own.is_empty() {
+                let exactly = own.iter().copied().filter(|n| n.can_be_in(owner));
+                let exactly: Vec<&Named> = exactly.collect();
+                return match exactly.is_empty() {
+                    true => own,
+                    false => exactly,
+                };
             }
-            if seen.insert(owner) {
-                stack.extend(self.bases.get(owner).into_iter().flatten());
+            if seen.insert(short) {
+                stack.extend(self.bases.get(short).into_iter().flatten());
             }
         }
-        false
+        Vec::new()
     }
 
     fn is_type(&self, name: &str) -> bool {
@@ -790,8 +837,13 @@ fn is_in(named: &Named, module: &str) -> bool {
     rest.is_some_and(|rest| rest.starts_with("::"))
 }
 
-/// The properties right in the type `owner`, where one of the same name isn't indexed. That can be
-/// a case of the same type, or belong to another type called the same.
+fn add_held<'a, 'g>(held: Vec<&'a Named<'g>>, add: &mut dyn FnMut(Vec<&'a Named<'g>>, Confidence)) {
+    let confidence = sure_if_one(&held);
+    add(held, confidence);
+}
+
+/// The properties right in the type `owner`, where one of the same name only holds a value.
+/// That can be a case of the same type, or belong to another type called the same.
 fn beside_held<'a, 'g>(all: &[&'a Named<'g>], owner: &str) -> Vec<&'a Named<'g>> {
     let owner = Some(last_segment(owner));
     all.iter()

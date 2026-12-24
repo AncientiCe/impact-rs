@@ -207,20 +207,6 @@ impl<'t> Reader<'t> {
             | "type_annotation"
             | "lambda_function_type"
             | "directive" => {}
-            "property_declaration" if self.is_held(node, around) => {
-                let name = declared_name(node, self.source).unwrap_or_default();
-                self.refer(around, EdgeKind::HasType, name, Place::Unknown, None);
-                self.children(node, around);
-            }
-            "enum_entry" => {
-                let mut cursor = node.walk();
-                let names: Vec<Node> = node.children_by_field_name("name", &mut cursor).collect();
-                for name in names {
-                    let name = text(name, self.source);
-                    self.refer(around, EdgeKind::HasType, name, Place::Unknown, None);
-                }
-                self.children(node, around);
-            }
             "attribute" => self.attribute(node, around),
             _ if is_implicit(node) => self.implicit_member(node, node, None, around),
             _ => self.children(node, around),
@@ -233,14 +219,6 @@ impl<'t> Reader<'t> {
             around,
             "if_statement" | "guard_statement" | "while_statement"
         ) && name.prev_sibling().is_some_and(|p| p.kind() == ".")
-    }
-
-    /// Whether it is a type's property that isn't indexed.
-    fn is_held(&self, property: Node<'t>, around: &Around<'t>) -> bool {
-        let body = property.parent();
-        !self.paths.contains_key(&property.id())
-            && !around.types.is_empty()
-            && body.is_some_and(|b| matches!(b.kind(), "class_body" | "enum_class_body"))
     }
 
     fn children(&mut self, node: Node<'t>, around: &Around<'t>) {

@@ -127,6 +127,7 @@ pub(crate) fn extract(root: Node, source: &[u8], prefix: &str) -> Vec<RefDecl> {
         dot_imports: Vec::new(),
         locals: Vec::new(),
         from: String::new(),
+        literal: None,
         out: Vec::new(),
     };
     references.collect_imports(root);
@@ -152,6 +153,8 @@ struct References<'a> {
     locals: Vec<(String, Option<Expression>)>,
     /// The symbol the code being walked belongs to.
     from: String,
+    /// The type of the composite literal being walked.
+    literal: Option<Expression>,
     out: Vec<RefDecl>,
 }
 
@@ -669,6 +672,12 @@ impl<'a> References<'a> {
         }
     }
 
+    fn visit_literal(&mut self, node: Node, made: Option<Expression>) {
+        let around = std::mem::replace(&mut self.literal, made);
+        self.visit_children(node);
+        self.literal = around;
+    }
+
     fn visit_field(&mut self, node: Node, field: &str) {
         if let Some(child) = node.child_by_field_name(field) {
             self.visit(child);
@@ -742,8 +751,30 @@ impl<'a> References<'a> {
                 for (index, child) in named_children(node).into_iter().enumerate() {
                     if index > 0 || !is_name(&child) {
                         self.visit(child);
+                        continue;
+                    }
+                    let made = self.literal.clone();
+                    if let Some(set) = made.and_then(|m| m.member(self.text(child))) {
+                        if set.module != EXTERNAL {
+                            let to = RefTarget::Module(set.module);
+                            self.push(EdgeKind::References, set.text, to);
+                        }
                     }
                 }
+            }
+            "composite_literal" => {
+                let made = node.child_by_field_name("type");
+                let made = made.and_then(|made| self.type_of(made));
+                self.visit_literal(node, made);
+            }
+            // `[]Server{{Handler: h}}` leaves out the type of what it holds.
+            "literal_element"
+                if node
+                    .named_child(0)
+                    .is_some_and(|c| c.kind() == "literal_value") =>
+            {
+                let made = self.literal.clone().and_then(|m| m.taken("[]"));
+                self.visit_literal(node, made);
             }
             "type_conversion_expression" | "type_instantiation_expression"
                 if instantiated(node).is_some() =>

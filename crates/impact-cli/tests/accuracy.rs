@@ -1503,3 +1503,51 @@ fn swift_testing_functions_are_tests() {
     ];
     assert_eq!(tests, expected);
 }
+
+/// Only what uses this field, not everything that uses its type.
+#[test]
+fn removing_a_field_reaches_what_uses_it() {
+    let email = ["given", "made", "nested", "typed", "written"];
+    for (language, module) in [
+        ("go", "shop"),
+        ("kotlin", "shop"),
+        ("swift", "shop"),
+        ("cpp", "shop"),
+    ] {
+        let project = Project::index(&format!("fields/{language}"));
+        let users = |change: &str| {
+            let report = project.run(&["change", change], "");
+            let direct = report["direct"].as_array().unwrap().clone();
+            let mut found: Vec<String> = direct
+                .iter()
+                .map(|d| {
+                    let path = d["path"].as_str().unwrap();
+                    let path = path.strip_prefix(&format!("{module}::")).unwrap_or(path);
+                    assert_eq!(d["confidence"], "Exact", "{language}: {change}: {path}");
+                    path.to_string()
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let (wanted, name, owner) = match language {
+            "go" => ("User.Email", "User.Name", "Shop.Owner"),
+            _ => ("User.email", "User.name", "Shop.owner"),
+        };
+        let mut expected = email.map(str::to_string).to_vec();
+        if language == "cpp" {
+            expected.insert(0, "User::size".to_string());
+        }
+        assert_eq!(users(&format!("remove field {wanted}")), expected);
+        assert!(users(&format!("remove field {name}")).contains(&"other".to_string()));
+        assert_eq!(users(&format!("remove field {owner}")), ["nested"]);
+        assert_eq!(
+            users(&format!("remove field Firm.{}", &wanted[5..])),
+            ["firm"]
+        );
+        if matches!(language, "kotlin" | "swift") {
+            let case = if language == "kotlin" { "RED" } else { "red" };
+            assert_eq!(users(&format!("remove variant Color::{case}")), ["red"]);
+        }
+    }
+}

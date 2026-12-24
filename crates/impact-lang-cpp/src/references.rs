@@ -173,6 +173,13 @@ impl<'t> Reader<'t> {
                 self.children(node, around);
             }
             "field_initializer" => self.initializer(node, around),
+            "field_expression" => {
+                self.member(node, EdgeKind::References, None, Vec::new(), around);
+            }
+            "initializer_pair" => {
+                self.designated(node, around);
+                self.children(node, around);
+            }
             "declaration" if around.is_code => self.declaration(node, around),
             "declaration" => {
                 self.prototypes(node, around);
@@ -200,6 +207,14 @@ impl<'t> Reader<'t> {
                     self.refer(around, EdgeKind::References, name, place, None);
                 }
             }
+            // `size_ + 1` can only read a member.
+            "identifier" if around.is_code && !around.types.is_empty() => {
+                let name = text(node, self.source);
+                if !around.locals.contains(name) {
+                    let place = Place::Field(around.types.clone());
+                    self.refer(around, EdgeKind::References, name, place, None);
+                }
+            }
             "qualified_identifier" => {
                 if let Some((place, name)) = self.qualified(node).filter(|_| is_value(node)) {
                     self.refer(around, EdgeKind::References, &name, place, None);
@@ -207,9 +222,6 @@ impl<'t> Reader<'t> {
             }
             "field_declaration" => {
                 self.prototypes(node, around);
-                if !around.types.is_empty() && !around.is_code {
-                    self.held(node, around);
-                }
                 self.children(node, around);
             }
             _ => self.children(node, around),
@@ -306,22 +318,6 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// The members a class only holds.
-    fn held(&mut self, node: Node<'t>, around: &Around<'t>) {
-        let mut cursor = node.walk();
-        let declarators: Vec<Node> = node
-            .children_by_field_name("declarator", &mut cursor)
-            .collect();
-        for declarator in declarators {
-            let is_held = function_declarator(declarator).is_none()
-                && !self.paths.contains_key(&declarator.id());
-            if let Some(name) = declared_name(declarator).filter(|_| is_held) {
-                let name = text(name, self.source);
-                self.refer(around, EdgeKind::HasType, name, Place::Unknown, None);
-            }
-        }
-    }
-
     fn call(&mut self, node: Node<'t>, around: &Around<'t>) {
         let arguments = node.child_by_field_name("arguments");
         let given = Some(given(arguments));
@@ -344,7 +340,7 @@ impl<'t> Reader<'t> {
                         self.refer_with(around, EdgeKind::Calls, &name, place, given, handed);
                     }
                 }
-                "field_expression" => self.member(named, given, handed, around),
+                "field_expression" => self.member(named, EdgeKind::Calls, given, handed, around),
                 _ => self.read(named, around),
             }
         }
@@ -353,10 +349,11 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// `block->Read(1)`.
+    /// `block->Read(1)`, or `block->size`, which gives nothing.
     fn member(
         &mut self,
         callee: Node<'t>,
+        kind: EdgeKind,
         given: Option<Vec<Given>>,
         handed: Vec<Argument>,
         around: &Around<'t>,
@@ -385,7 +382,7 @@ impl<'t> Reader<'t> {
                     }
                 }
             };
-            self.refer_with(around, EdgeKind::Calls, name, place, given, handed);
+            self.refer_with(around, kind, name, place, given, handed);
         }
         self.read(of, around);
     }
@@ -428,8 +425,34 @@ impl<'t> Reader<'t> {
                 let given = Some(given(Some(*arguments)));
                 let handed = self.handed(Some(*arguments));
                 self.refer_with(around, EdgeKind::Calls, name, place, given, handed);
+                let place = Place::Field(around.types.clone());
+                self.refer(around, EdgeKind::References, name, place, None);
             }
             self.read(*arguments, around);
+        }
+    }
+
+    /// `Block{.size = 1}`, and `Block block = {.size = 1};`.
+    fn designated(&mut self, node: Node<'t>, around: &Around<'t>) {
+        let name = node.child_by_field_name("designator");
+        let name = name.and_then(|d| child_of_kind(d, "field_identifier"));
+        let of = self
+            .stack
+            .iter()
+            .rev()
+            .skip(2)
+            .find_map(|n| match n.kind() {
+                "init_declarator" | "field_initializer" => None,
+                _ => Some(
+                    n.child_by_field_name("type")
+                        .filter(|of| is_class_name(*of)),
+                ),
+            });
+        if let (Some(name), Some(of)) = (name, of.flatten()) {
+            let of = segments(text(of, self.source)).join("::");
+            let place = Place::Field(vec![of]);
+            let name = text(name, self.source);
+            self.refer(around, EdgeKind::References, name, place, None);
         }
     }
 

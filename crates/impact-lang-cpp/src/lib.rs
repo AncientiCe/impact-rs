@@ -100,7 +100,7 @@ impl LanguageAdapter for CppAdapter {
             is_abstract: false,
             method: None,
         };
-        let mut outline = outline(ast);
+        let (mut outline, held) = outline(ast);
         // A template is where it is declared, not where the same file makes a special case.
         let whole: HashSet<String> = outline
             .iter()
@@ -108,7 +108,7 @@ impl LanguageAdapter for CppAdapter {
             .map(|d| d.path.clone())
             .collect();
         outline.retain(|d| !d.is_partial || !whole.contains(&d.path));
-        let declared = outline.into_iter().map(|declared| SymbolDecl {
+        let declared = outline.into_iter().chain(held).map(|declared| SymbolDecl {
             kind: declared.kind,
             qualified_path: declared.path,
             line: declared.node.start_position().row + 1,
@@ -131,7 +131,7 @@ impl LanguageAdapter for CppAdapter {
     }
 
     fn extract_references(&self, ast: &FileAst) -> Vec<RefDecl> {
-        references::extract(ast, &outline(ast))
+        references::extract(ast, &outline(ast).0)
     }
 
     fn extract_contract_refs(&self, _ast: &FileAst) -> Vec<ContractRef> {
@@ -184,25 +184,28 @@ struct Parameter {
     type_name: String,
 }
 
-/// Every declaration of a file that is indexed.
-fn outline(ast: &FileAst) -> Vec<Declared<'_>> {
+/// Every declaration of a file that is indexed, those that only hold a value apart.
+fn outline(ast: &FileAst) -> (Vec<Declared<'_>>, Vec<Declared<'_>>) {
     let mut outline = Outline {
         source: &ast.source,
         is_header: HEADERS.iter().any(|ext| ast.path.ends_with(ext)),
         found: Vec::new(),
+        held: Vec::new(),
     };
     let prefix = module_prefix(&ast.path);
     outline.declarations(ast.tree.root_node(), &prefix, None);
     let mut found = outline.found;
     tell_overloads_apart(&mut found);
     found.retain(|declared| !declared.is_prototype);
-    found
+    (found, outline.held)
 }
 
 struct Outline<'t> {
     source: &'t str,
     is_header: bool,
     found: Vec<Declared<'t>>,
+    /// The members that only hold a value.
+    held: Vec<Declared<'t>>,
 }
 
 impl<'t> Outline<'t> {
@@ -413,14 +416,19 @@ impl<'t> Outline<'t> {
                     && of.is_some_and(is_class_name);
                 is_constructed || contains_call(value)
             });
-            let Some(name) = declared_name(declarator).filter(|_| is_set) else {
+            let is_field = node.kind() == "field_declaration" && owner.is_some();
+            let Some(name) = declared_name(declarator).filter(|_| is_set || is_field) else {
                 continue;
             };
             let own = segments(text(name, self.source));
             let outer = own.len().checked_sub(2).map(|at| own[at].clone());
-            self.found.push(Declared {
+            let (found, kind) = match is_set {
+                true => (&mut self.found, NodeKind::Field),
+                false => (&mut self.held, NodeKind::Value),
+            };
+            found.push(Declared {
                 node: declarator,
-                kind: NodeKind::Field,
+                kind,
                 path: join_path(prefix, &own.join("::")),
                 owner: outer.or(owner.map(str::to_string)),
                 takes: None,

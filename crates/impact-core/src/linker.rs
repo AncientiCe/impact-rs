@@ -36,6 +36,9 @@ pub struct Resolver<'g> {
     /// The functions sharing one path but for the `[..]` telling them apart (see
     /// `without_variant`), by the path they share.
     variants: HashMap<&'g str, Vec<NodeId>>,
+    /// The fields that only hold a value (`NodeKind::Value`), by their own name. None of
+    /// the other maps has them.
+    held: HashMap<&'g str, Vec<(&'g str, NodeId)>>,
     /// The parameter type of each function that has others beside it which differ only in
     /// that (see `SymbolDecl::method`), for `for_argument`.
     parameters: HashMap<NodeId, &'g str>,
@@ -257,6 +260,7 @@ impl<'g> Resolver<'g> {
     ) -> Self {
         let mut by_qualified_path = HashMap::new();
         let mut variants: HashMap<&str, Vec<NodeId>> = HashMap::new();
+        let mut held: HashMap<&str, Vec<(&str, NodeId)>> = HashMap::new();
         let mut parameters = HashMap::new();
         let mut by_last_two_segments: HashMap<String, Vec<NodeId>> = HashMap::new();
         let mut by_short_name: HashMap<&str, Vec<Candidate>> = HashMap::new();
@@ -279,6 +283,12 @@ impl<'g> Resolver<'g> {
             ))
         });
         for node in nodes {
+            if node.kind == NodeKind::Value {
+                let path = node.qualified_path.as_str();
+                let name = path.rsplit("::").next().unwrap_or(path);
+                held.entry(name).or_default().push((path, node.id.clone()));
+                continue;
+            }
             if matches!(node.kind, NodeKind::Module) {
                 let segments: Vec<&str> = node.qualified_path.split("::").collect();
                 for segment in segments.iter().copied() {
@@ -343,6 +353,7 @@ impl<'g> Resolver<'g> {
         Self {
             by_qualified_path,
             variants,
+            held,
             parameters,
             by_last_two_segments,
             by_short_name,
@@ -371,6 +382,46 @@ impl<'g> Resolver<'g> {
         let ids: Vec<NodeId> = matches.iter().map(|c| c.id.clone()).collect();
         let confidence = self.name_confidence(&ids);
         Some((ids, confidence))
+    }
+
+    /// The fields that only hold a value which a user can mean by `path`: `User::email`, or
+    /// just `email`.
+    pub fn values(&self, path: &str) -> Option<Vec<NodeId>> {
+        let segments: Vec<&str> = path.split("::").collect();
+        let named = self.held.get(segments.last()?)?;
+        let ids = |wanted: &dyn Fn(&str) -> bool| -> Vec<NodeId> {
+            let found = named.iter().filter(|(path, _)| wanted(path));
+            found.map(|(_, id)| id.clone()).collect()
+        };
+        let exactly = ids(&|p| p == path);
+        let found = match exactly.is_empty() && segments.len() <= 2 {
+            true => ids(&|p| p.split("::").collect::<Vec<_>>().ends_with(&segments)),
+            false => exactly,
+        };
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// The field `name` of the type a user calls `type_path`, if it is indexed.
+    pub fn field(&self, type_path: &str, name: &str) -> Option<Vec<NodeId>> {
+        let owner = type_path.rsplit("::").next().unwrap_or(type_path);
+        let is_known = self.types.contains(type_path);
+        let runs_code = |path: &str| -> Vec<NodeId> {
+            let named = self.by_short_name.get(name).into_iter().flatten();
+            let fields = named.filter(|c| c.kind == NodeKind::Field);
+            let wanted: Vec<&str> = path.split("::").collect();
+            let found = fields.filter(|c| c.segments.ends_with(&wanted));
+            found.map(|c| c.id.clone()).collect()
+        };
+        // Swift can declare a property away from its type, in a file with another path.
+        let mut paths = vec![format!("{type_path}::{name}")];
+        if is_known {
+            paths.push(format!("{owner}::{name}"));
+        }
+        paths.into_iter().find_map(|path| {
+            let mut found = self.values(&path).unwrap_or_default();
+            found.extend(runs_code(&path));
+            (!found.is_empty()).then_some(found)
+        })
     }
 
     /// How sure a match by name alone is: `Exact` for one symbol, `Probable` for several

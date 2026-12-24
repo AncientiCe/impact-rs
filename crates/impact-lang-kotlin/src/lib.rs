@@ -346,8 +346,11 @@ impl<'t> Outline<'t> {
                         "class_declaration" => DeclarationKind::Type,
                         _ => DeclarationKind::Object,
                     };
-                    let symbol = (node.kind() != "enum_entry").then_some(NodeKind::Type);
-                    let index = self.add(node, name, path.clone(), kind, owner, symbol);
+                    let symbol = match node.kind() {
+                        "enum_entry" => NodeKind::Value,
+                        _ => NodeKind::Type,
+                    };
+                    let index = self.add(node, name, path.clone(), kind, owner, Some(symbol));
                     self.members(node, index, &path);
                 }
                 // Its members go by its owner's name.
@@ -363,7 +366,11 @@ impl<'t> Outline<'t> {
                     self.add(node, name, path, DeclarationKind::Alias, owner, None);
                 }
                 ("property_declaration", _) => {
-                    let symbol = runs_code(node).then_some(NodeKind::Field);
+                    let is_held = owner.is_some() && receiver_type(node).is_none();
+                    let symbol = match runs_code(node) {
+                        true => Some(NodeKind::Field),
+                        false => is_held.then_some(NodeKind::Value),
+                    };
                     for name in bound_names(node) {
                         let name = text(name, self.source);
                         let path = join_path(prefix, name);
@@ -384,7 +391,8 @@ impl<'t> Outline<'t> {
                     let name = text(name, self.source);
                     let path = join_path(prefix, name);
                     let kind = DeclarationKind::Value;
-                    self.add(parameter, name, path, kind, Some(index), None);
+                    let symbol = Some(NodeKind::Value);
+                    self.add(parameter, name, path, kind, Some(index), symbol);
                 }
             }
         }
@@ -400,7 +408,8 @@ impl<'t> Outline<'t> {
 /// takes behind its name: `close[Cart.(String)]`.
 fn tell_overloads_apart(found: &mut [Declared], source: &str) {
     let mut count: HashMap<String, usize> = HashMap::new();
-    for declared in found.iter().filter(|d| d.symbol.is_some()) {
+    let is_counted = |d: &&Declared| d.symbol.is_some_and(|kind| kind != NodeKind::Value);
+    for declared in found.iter().filter(is_counted) {
         *count.entry(declared.path.clone()).or_default() += 1;
     }
     for declared in found.iter_mut() {

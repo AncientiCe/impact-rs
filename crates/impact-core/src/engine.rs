@@ -418,14 +418,21 @@ pub fn compute_file_impact(graph: &SymbolGraph, file: &str) -> ImpactReport {
 /// heard of, most likely a typo.
 pub fn compute_symbol_impact(graph: &SymbolGraph, path: &str) -> Option<ImpactReport> {
     let resolver = Resolver::build(graph);
-    let (ids, _confidence) = resolver.resolve(path)?;
-    let seeds: HashSet<NodeId> = ids.into_iter().collect();
-    Some(compute_impact(graph, seeds))
+    let ids = match resolver.resolve(path) {
+        Some((ids, _confidence)) => ids,
+        None => resolver.values(path)?,
+    };
+    Some(compute_impact(graph, ids.into_iter().collect()))
 }
 
 /// Change-mode query: resolves `spec`'s target path and computes its blast radius — see
 /// `ChangeSpec::target_path` for how each change kind maps to a resolvable path.
 pub fn compute_change_impact(graph: &SymbolGraph, spec: &ChangeSpec) -> Option<ImpactReport> {
+    if let ChangeSpec::RemoveField { type_path, field } = spec {
+        if let Some(ids) = Resolver::build(graph).field(type_path, field) {
+            return Some(compute_impact(graph, ids.into_iter().collect()));
+        }
+    }
     compute_symbol_impact(graph, &spec.target_path())
 }
 
@@ -454,9 +461,11 @@ pub fn compute_diff_impact(graph: &SymbolGraph, touches: &DiffTouches) -> Impact
                 .collect();
             // A line inside a method changes the method. Its class is only the wrapper
             // around it: counting that as changed too would report everything that names
-            // the class, whichever method it uses.
+            // the class, whichever method it uses. A field is different: whatever makes
+            // something of the type has to know about a new one.
             let is_wrapper = |n: &Node| matches!(n.kind, NodeKind::Type | NodeKind::Trait);
-            let in_member = touched.iter().any(|n| !is_wrapper(n));
+            let is_code = |n: &Node| !is_wrapper(n) && n.kind != NodeKind::Value;
+            let in_member = touched.iter().any(|n| is_code(n));
             seeds.extend(
                 touched
                     .iter()

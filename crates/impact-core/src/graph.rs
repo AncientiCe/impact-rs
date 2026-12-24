@@ -50,7 +50,11 @@ pub enum NodeKind {
     Module,
     Type,
     Function,
+    /// An enum's variant, or a property or variable that runs code.
     Field,
+    /// A field, property or enum case that only holds a value. Only what is known to use it
+    /// leads to it: a name alone never does.
+    Value,
     Trait,
     Contract(ContractKind),
 }

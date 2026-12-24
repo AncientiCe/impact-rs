@@ -94,7 +94,15 @@ impl LanguageAdapter for SwiftAdapter {
                     .map(|t| t.into_iter().map(|p| p.shape).collect()),
             }),
         });
-        std::iter::once(module).chain(declared).collect()
+        let mut found: Vec<SymbolDecl> = std::iter::once(module).chain(declared).collect();
+        held(
+            ast.tree.root_node(),
+            &module_prefix(&ast.path),
+            None,
+            &ast.source,
+            &mut found,
+        );
+        found
     }
 
     fn extract_references(&self, ast: &FileAst) -> Vec<RefDecl> {
@@ -103,6 +111,57 @@ impl LanguageAdapter for SwiftAdapter {
 
     fn extract_contract_refs(&self, _ast: &FileAst) -> Vec<ContractRef> {
         Vec::new()
+    }
+}
+
+/// The properties of a type that only hold a value, and the cases of an enum.
+fn held(
+    around: Node,
+    prefix: &str,
+    owner: Option<&str>,
+    source: &str,
+    found: &mut Vec<SymbolDecl>,
+) {
+    for node in named_children(around) {
+        let mut cursor = node.walk();
+        let names: Vec<Node> = match node.kind() {
+            "class_declaration" => {
+                let name = declared_name(node, source);
+                if let (Some(name), Some(body)) = (name, node.child_by_field_name("body")) {
+                    let path = join_path(prefix, &name.replace('.', "::"));
+                    held(body, &path, Some(last_name(name)), source, found);
+                }
+                continue;
+            }
+            "ERROR" => {
+                held(node, prefix, owner, source, found);
+                continue;
+            }
+            "enum_entry" => node.children_by_field_name("name", &mut cursor).collect(),
+            "property_declaration" if !runs_code(node) => node
+                .children_by_field_name("name", &mut cursor)
+                .flat_map(identifiers)
+                .collect(),
+            _ => continue,
+        };
+        let Some(owner) = owner else {
+            continue;
+        };
+        found.extend(names.into_iter().map(|name| SymbolDecl {
+            kind: NodeKind::Value,
+            qualified_path: join_path(prefix, text(name, source)),
+            line: node.start_position().row + 1,
+            end_line: node.end_position().row + 1,
+            is_test: false,
+            is_generated: false,
+            is_default_export: false,
+            is_abstract: false,
+            method: Some(MethodShape {
+                is_local: is_private(node, source),
+                owner: Some(owner.to_string()),
+                ..MethodShape::default()
+            }),
+        }));
     }
 }
 
@@ -380,6 +439,15 @@ fn first_identifier(node: Node) -> Option<Node> {
         return Some(node);
     }
     named_children(node).into_iter().find_map(first_identifier)
+}
+
+/// Every name a pattern binds: `(x, y)`.
+fn identifiers(pattern: Node) -> Vec<Node> {
+    if pattern.kind() == "simple_identifier" {
+        return vec![pattern];
+    }
+    let parts = named_children(pattern).into_iter();
+    parts.flat_map(identifiers).collect()
 }
 
 /// The classes and protocols a type's declaration names, each by its last name.

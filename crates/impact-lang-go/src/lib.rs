@@ -354,6 +354,12 @@ fn walk(
                         is_generated_file,
                     );
                 }
+                for spec in specs {
+                    for (path, field) in struct_fields(spec, source) {
+                        let path = join_path(prefix, &path);
+                        push(out, NodeKind::Value, path, field, false, is_generated_file);
+                    }
+                }
                 for spec in interface_method_specs(child, source) {
                     push(
                         out,
@@ -387,6 +393,31 @@ fn walk(
             _ => {}
         }
     }
+}
+
+/// The fields of a struct, `User::Email`, and where each is declared. An embedded type's
+/// goes by the type's name.
+fn struct_fields<'a>(spec: Node<'a>, source: &[u8]) -> Vec<(String, Node<'a>)> {
+    let definition = spec.child_by_field_name("type");
+    let lists = definition
+        .filter(|d| d.kind() == "struct_type")
+        .map(named_children);
+    let Some(owner) = declared_name(spec, source) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for field in lists.into_iter().flatten().flat_map(named_children) {
+        let mut cursor = field.walk();
+        let names = field.children_by_field_name("name", &mut cursor);
+        let mut names: Vec<&str> = names.filter_map(|n| n.utf8_text(source).ok()).collect();
+        if names.is_empty() {
+            let embedded = field.child_by_field_name("type");
+            names.extend(embedded.and_then(|e| embedded_type_name(e, source)));
+        }
+        names.retain(|name| *name != "_");
+        found.extend(names.iter().map(|name| (join_path(owner, name), field)));
+    }
+    found
 }
 
 /// One method an interface declared here names: see `interface_method_specs`.

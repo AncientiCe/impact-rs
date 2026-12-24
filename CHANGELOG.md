@@ -6,6 +6,10 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 
 ### Changed
 
+- Go, Kotlin, Swift and C++: `remove field User.email` reports what reads, writes or sets that
+  field, not everything that uses `User`. The types in front of it are followed the same way
+  as for calls. A field the index doesn't know still gives everything that uses the type. In
+  Kotlin and Swift, `remove variant Color::RED` works for enum cases.
 - Swift and C++: a call or property read goes to the type its receiver has, followed through
   variables, function results, properties, closures, generics, casts, smart pointers,
   iterators, aliases and inheritance in any file of the project. `cart.add(row)` used to go to
@@ -26,6 +30,9 @@ All notable changes to `impact` are documented here. Format follows [Keep a Chan
 - Swift: a computed property is found when an enum case, or a type of the same name in
   another package, has a stored member called the same.
 - Swift: reading a property no longer counts as a use of a function with the same name.
+- Swift: functions marked `@Test` are tests.
+- Kotlin: a guard in a `when` (`is Box if box.full ->`) no longer loses the rest of the file.
+- Go: calls inside a project that declares only functions without results are found.
 
 ## [0.14.0] - 2026-12-24
 

@@ -28,13 +28,9 @@ pub enum ChangeSpec {
         enum_path: String,
         variant: String,
     },
-    /// Coarser than the other variants: this project doesn't track field-access
-    /// expressions (`expr.field`) at all — doing so precisely would need to know
-    /// `expr`'s static type, which requires the type-checking fidelity this tool
-    /// deliberately doesn't have (see the resolution tradeoff in `Resolver`'s docs). So a
-    /// field removal's blast radius is approximated as "the containing type's blast
-    /// radius" — broader than strictly correct, but honest about what's actually known,
-    /// rather than silently pretending field-level precision it doesn't have.
+    /// What uses the field, where the index knows it (`NodeKind::Value`, or
+    /// `NodeKind::Field` for one that runs code). For any other name it is everything that
+    /// uses the type: broader than right, but nothing is left out silently.
     RemoveField {
         type_path: String,
         field: String,
@@ -44,8 +40,8 @@ pub enum ChangeSpec {
 impl ChangeSpec {
     /// The path this change resolves against when computing blast radius. `RemoveVariant`
     /// combines its two parts into the `Enum::Variant` shape `Resolver` already
-    /// understands (its "last two segments" tier); `RemoveField` resolves to its
-    /// containing type, per the doc on that variant.
+    /// understands (its "last two segments" tier); `RemoveField` gives its containing type,
+    /// for when the field itself isn't indexed (see `compute_change_impact`).
     pub fn target_path(&self) -> String {
         match self {
             ChangeSpec::Rename { path }

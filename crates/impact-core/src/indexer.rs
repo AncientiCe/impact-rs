@@ -225,7 +225,7 @@ impl<'a> Indexer<'a> {
 
             stats.symbols_indexed += nodes
                 .iter()
-                .filter(|n| !matches!(n.kind, NodeKind::Module))
+                .filter(|n| !matches!(n.kind, NodeKind::Module | NodeKind::Value))
                 .count();
             cache.replace_file(&rel_str, &content_hash, &nodes, &refs, &contract_refs)?;
             stats.files_indexed += 1;

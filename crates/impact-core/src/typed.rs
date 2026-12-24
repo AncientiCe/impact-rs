@@ -13,7 +13,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{RefDecl, RefTarget};
-use crate::graph::{Confidence, EdgeKind, NodeId, SymbolGraph};
+use crate::graph::{Confidence, EdgeKind, NodeId, NodeKind, SymbolGraph};
 use crate::library;
 
 /// An index into `FileDeclarations::expressions`.
@@ -331,7 +331,8 @@ struct Shape<'a> {
 pub struct Typed<'g> {
     files: Vec<&'g FileDeclarations>,
     by_path: HashMap<&'g str, u32>,
-    nodes: HashMap<(&'g str, &'g str), NodeId>,
+    /// A property can have the path of a function, so the last says whether it is one.
+    nodes: HashMap<(&'g str, &'g str, bool), NodeId>,
     classes: Vec<Class>,
     /// Types by their full name.
     class_names: HashMap<String, ClassId>,
@@ -387,7 +388,11 @@ impl<'g> Typed<'g> {
         }
         typed.nodes = graph
             .nodes()
-            .map(|n| ((n.file.as_str(), n.qualified_path.as_str()), n.id.clone()))
+            .map(|n| {
+                let is_function = n.kind == NodeKind::Function;
+                let key = (n.file.as_str(), n.qualified_path.as_str(), is_function);
+                (key, n.id.clone())
+            })
             .collect();
         typed.collect_declarations();
         for class in 0..typed.classes.len() as ClassId {
@@ -490,6 +495,9 @@ impl<'g> Typed<'g> {
                 found.push((node, confidence));
             }
         }
+        for id in self.set_by(&chosen, self.expression(file, *id)) {
+            found.extend(self.node(id).map(|node| (node, Confidence::Exact)));
+        }
         // A guess by name already has every type's.
         if !chosen.is_guess {
             for id in self.overriding(&chosen) {
@@ -503,10 +511,37 @@ impl<'g> Typed<'g> {
         found
     }
 
+    /// The properties that making something of a type sets by name: `User(email = "a")`.
+    fn set_by(&self, chosen: &Chosen, made: &Expression) -> Vec<DeclarationId> {
+        let Expression::Call { arguments, .. } = made else {
+            return Vec::new();
+        };
+        let constructors = chosen.candidates.iter().filter(|c| c.constructs);
+        let types = constructors.filter_map(|c| {
+            let owner = self.declaration(c.id).owner.map(|owner| (c.id.0, owner));
+            let own = self.class_of.get(&c.id).copied();
+            own.or_else(|| self.class_of.get(&owner?).copied())
+        });
+        let types: HashSet<ClassId> = types.collect();
+        let mut found = Vec::new();
+        for class in types {
+            let members = &self.classes[class as usize].members;
+            for name in arguments.iter().filter_map(|a| a.name.as_deref()) {
+                let named = members.get(name).into_iter().flatten().copied();
+                found.extend(
+                    named.filter(|id| self.declaration(*id).kind == DeclarationKind::Value),
+                );
+            }
+        }
+        found
+    }
+
     fn node(&self, id: DeclarationId) -> Option<NodeId> {
+        let declaration = self.declaration(id);
         let key = (
             self.files[id.0 as usize].file.as_str(),
-            self.declaration(id).path.as_str(),
+            declaration.path.as_str(),
+            declaration.kind == DeclarationKind::Function,
         );
         self.nodes.get(&key).cloned()
     }
