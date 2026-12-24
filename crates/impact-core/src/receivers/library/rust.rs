@@ -105,7 +105,7 @@ fn holding<'t>(of: impl IntoIterator<Item = &'t Type>) -> Option<Type> {
 
 fn hold(of: &Type, held: &mut Vec<Type>) -> Option<()> {
     match of {
-        Type::Unknown => None,
+        Type::Unknown | Type::Parameter(_) => None,
         Type::Named {
             is_declared: true, ..
         } => {

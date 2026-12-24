@@ -145,7 +145,13 @@ pub(crate) struct Followed<'g> {
     members: HashMap<(&'g str, &'g str), Vec<&'g Node>>,
     /// The types directly extending each type.
     subtypes: OnceCell<HashMap<String, Vec<String>>>,
+    /// The functions implementing members of each type outside of any type.
+    implementing: OnceCell<HashMap<String, Vec<&'g Node>>>,
     language: &'g str,
+    modules: &'g dyn Modules,
+    by_path: HashMap<&'g str, &'g Node>,
+    /// By path and line, for functions that share a path.
+    by_line: HashMap<(&'g str, usize), &'g Node>,
     /// What was found out about each thing members are used on.
     known: RefCell<HashMap<Used, Type>>,
 }
@@ -167,7 +173,11 @@ impl<'g> Followed<'g> {
             .filter(|n| is_type(n))
             .map(|n| n.qualified_path.as_str())
             .collect();
+        let mut by_path = HashMap::new();
+        let mut by_line = HashMap::new();
         for node in nodes {
+            by_path.insert(node.qualified_path.as_str(), node);
+            by_line.insert((node.qualified_path.as_str(), node.line), node);
             let path = match &node.method {
                 Some(_) => without_variant(&node.qualified_path),
                 None => &node.qualified_path,
@@ -195,13 +205,22 @@ impl<'g> Followed<'g> {
             receivers,
             members,
             subtypes: OnceCell::new(),
+            implementing: OnceCell::new(),
             language,
+            modules,
+            by_path,
+            by_line,
             known: RefCell::new(HashMap::new()),
         })
     }
 
     /// What `used` leads to, or `None` if the type of what it is used on can't be found out.
     pub(crate) fn resolve(&self, used: &Follow) -> Option<Vec<(NodeId, Confidence)>> {
+        if let Some(module) = self.receivers.namespace(&used.of, &used.module) {
+            let path = self.modules.locate(&used.module, &module, &used.member)?;
+            let found = self.by_path.get(path.trim_start_matches("::"))?;
+            return Some(vec![(found.id.clone(), Confidence::Exact)]);
+        }
         let types: Vec<String> = used
             .types
             .iter()
@@ -254,7 +273,7 @@ impl<'g> Followed<'g> {
 
     fn on(&self, of: &Type, used: &Follow, depth: usize) -> Option<Vec<(NodeId, Confidence)>> {
         let (path, is_declared) = match of {
-            Type::Unknown => return None,
+            Type::Unknown | Type::Parameter(_) => return None,
             // `Arc::new` is that of the `Arc`, and not of what is in it.
             Type::Itself(of) => return self.on(of, used, MAX_BEHIND),
             Type::Pointer(of) => return self.on(of, used, depth),
@@ -269,7 +288,11 @@ impl<'g> Followed<'g> {
                 let known: Vec<_> = all.iter().map(|of| self.on(of, used, depth)).collect();
                 let is_known = known.iter().all(Option::is_some);
                 let mut each: Vec<Vec<_>> = known.into_iter().flatten().collect();
-                each.retain(|found| !found.is_empty());
+                // One that has the member itself counts for more than one that only a subtype
+                // of has it.
+                let has_own = |found: &Vec<_>| found.iter().any(|(_, c)| *c == Confidence::Exact);
+                let is_own = each.iter().any(has_own);
+                each.retain(|found| !found.is_empty() && (!is_own || has_own(found)));
                 if each.is_empty() && !is_known {
                     return None;
                 }
@@ -286,7 +309,17 @@ impl<'g> Followed<'g> {
             } => (path, *is_declared),
         };
         let extended = self.receivers.with_extended(of);
-        let own = self.own(of, used);
+        let mut own = Vec::new();
+        let mut implementing = Vec::new();
+        for of in extended.iter() {
+            if let Type::Named { path, .. } = of {
+                implementing.extend(self.implementing(path, used));
+                own = self.at(path, used);
+            }
+            if !own.is_empty() {
+                break;
+            }
+        }
         // Every type of the project that is an `Iterable` says nothing about this one.
         let can_differ = is_declared && !CONSTRUCTORS.contains(&used.member.as_str());
         let instead = match can_differ {
@@ -301,6 +334,7 @@ impl<'g> Followed<'g> {
         found.extend(
             instead
                 .into_iter()
+                .chain(implementing)
                 .map(|n| (n.id.clone(), Confidence::Probable)),
         );
         if found.is_empty() {
@@ -354,6 +388,38 @@ impl<'g> Followed<'g> {
         }
     }
 
+    /// The functions that are this member of the type at `path` without being in it.
+    fn implementing(&self, path: &str, used: &Follow) -> impl Iterator<Item = &'g Node> + '_ {
+        let implementing = self.implementing.get_or_init(|| {
+            let mut found: HashMap<String, Vec<&Node>> = HashMap::new();
+            for (name, language, fact) in &self.facts.all {
+                let Says::Implements(of, line) = &fact.says else {
+                    continue;
+                };
+                let path = match fact.module.is_empty() {
+                    true => name.to_string(),
+                    false => format!("{}::{name}", fact.module),
+                };
+                let node = self.by_line.get(&(path.as_str(), *line));
+                let Some(node) = node.filter(|_| *language == self.language) else {
+                    continue;
+                };
+                let mut stack = vec![self.receivers.follow(of, &fact.module, &fact.types)];
+                while let Some(of) = stack.pop() {
+                    match of {
+                        Type::Named { path, .. } => found.entry(path).or_default().push(node),
+                        Type::All(all) | Type::OneOf(all) => stack.extend(all),
+                        _ => {}
+                    }
+                }
+            }
+            found
+        });
+        let all = implementing.get(path).into_iter().flatten().copied();
+        let name = used.member.clone();
+        all.filter(move |n| n.qualified_path.rsplit("::").next() == Some(&name))
+    }
+
     /// What may run instead: the members of the types extending the one at `path`.
     fn instead(&self, path: &str, used: &Follow) -> Vec<&'g Node> {
         let subtypes = self.subtypes.get_or_init(|| {
@@ -381,6 +447,7 @@ impl<'g> Followed<'g> {
             for subtype in subtypes.get(path).into_iter().flatten() {
                 if seen.insert(subtype) {
                     found.extend(self.at(subtype, used));
+                    found.extend(self.implementing(subtype, used));
                     stack.push(subtype);
                 }
             }

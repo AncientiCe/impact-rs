@@ -468,7 +468,7 @@ impl<'g> Names<'g> {
         add: &mut dyn FnMut(Vec<&'a Named<'g>>, Confidence),
     ) -> bool {
         let (path, is_declared) = match of {
-            Type::Unknown => return false,
+            Type::Unknown | Type::Parameter(_) => return false,
             Type::Itself(of) | Type::Pointer(of) => return self.on(of, name, all, call, add),
             Type::All(of) => {
                 let known = of.iter().map(|of| self.on(of, name, all, call, add));

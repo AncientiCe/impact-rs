@@ -53,10 +53,13 @@ pub enum Written {
     Pointer(Box<Written>),
     /// `Priced & Labeled`.
     All(Vec<Written>),
+    /// `Cart | Order`.
+    OneOf(Vec<Written>),
     /// Whatever type a call asks for that is one of these.
     AnyOf(Box<Written>),
-    /// `Cart | Order`: one of these.
-    OneOf(Vec<Written>),
+    /// Type parameter number so and so of the function itself, for a language whose calls can
+    /// say what it stands for (see `Value::With`).
+    Parameter(usize),
 }
 
 /// An expression, as far as its type can depend on it.
@@ -78,6 +81,10 @@ pub enum Value {
     Base,
     Member(Box<Value>, String),
     Call(Box<Value>, Vec<Given>),
+    /// `make<Cart>`: what is made or called with what its type parameters stand for.
+    With(Box<Value>, Vec<Written>),
+    /// Something made of these: `{ cart: makeCart() }`.
+    Parts(Vec<(String, Value)>),
     /// `rows[0]`
     Index(Box<Value>, Vec<Given>),
     /// `*row`
@@ -136,6 +143,7 @@ impl Value {
             Value::Supposed(_) => true,
             Value::Member(of, _)
             | Value::Call(of, _)
+            | Value::With(of, _)
             | Value::Index(of, _)
             | Value::Target(of)
             | Value::Pointed(of)
@@ -152,6 +160,7 @@ impl Value {
                 gives: other,
             } => one.is_supposed() || other.is_supposed(),
             Value::OneOf(all) | Value::Made(_, all) => all.iter().any(Value::is_supposed),
+            Value::Parts(parts) => parts.iter().any(|(_, part)| part.is_supposed()),
             Value::Unknown
             | Value::Of(_)
             | Value::Type(_)
@@ -182,6 +191,9 @@ pub enum Says {
     Gives(Vec<(ParameterShape, Written)>, Value),
     /// The name is another one for this type.
     Means(Written),
+    /// The function, declared at this line, is that member of whatever this is: `{ total() {..} }`
+    /// where a `Cart` has to be.
+    Implements(Value, usize),
     /// A type with these type parameters, and what they have to be, extends these types.
     Extends(Vec<(String, Written)>, Vec<Written>),
 }
@@ -208,6 +220,8 @@ pub(crate) enum Type {
     All(Vec<Type>),
     /// One of these. Which one can't be told.
     OneOf(Vec<Type>),
+    /// A type parameter of a function that a call can say more about.
+    Parameter(usize),
 }
 
 impl Type {
@@ -230,7 +244,26 @@ impl Type {
             0 => Type::Unknown,
             1 => found.remove(0),
             count if count <= MAX_CHOICES => Type::OneOf(found),
-            _ => Type::Unknown,
+            _ => Type::one_named(&found),
+        }
+    }
+
+    /// The type that all of these are, whatever each is made with.
+    fn one_named(types: &[Type]) -> Self {
+        let Some(Type::Named {
+            path, is_declared, ..
+        }) = types.first()
+        else {
+            return Type::Unknown;
+        };
+        let is_it = |of: &Type| matches!(of, Type::Named { path: other, .. } if other == path);
+        match types.iter().all(is_it) {
+            true => Type::Named {
+                path: path.clone(),
+                is_declared: *is_declared,
+                arguments: Vec::new(),
+            },
+            false => Type::Unknown,
         }
     }
 
@@ -272,10 +305,49 @@ impl Type {
         }
     }
 
+    fn is_outside(&self) -> bool {
+        matches!(
+            self,
+            Type::Named {
+                is_declared: false,
+                ..
+            }
+        )
+    }
+
     fn argument(&self, at: usize) -> Type {
         match self {
             Type::Named { arguments, .. } => arguments.get(at).cloned().unwrap_or(Type::Unknown),
             _ => Type::Unknown,
+        }
+    }
+
+    /// This with what a call says the type parameters of the function stand for.
+    fn with(self, stated: &[Type]) -> Type {
+        let each = |types: Vec<Type>| types.into_iter().map(|t| t.with(stated)).collect();
+        match self {
+            Type::Parameter(at) => stated.get(at).cloned().unwrap_or(Type::Unknown),
+            Type::Named {
+                path,
+                is_declared,
+                arguments,
+            } => Type::Named {
+                path,
+                is_declared,
+                arguments: each(arguments),
+            },
+            Type::Itself(of) => itself(of.with(stated)),
+            Type::Pointer(of) => Type::Pointer(Box::new(of.with(stated))),
+            Type::Tuple(parts) => {
+                let parts = parts.into_iter();
+                Type::Tuple(parts.map(|(label, t)| (label, t.with(stated))).collect())
+            }
+            Type::Function(takes, gives) => {
+                Type::Function(each(takes), Box::new(gives.with(stated)))
+            }
+            Type::All(all) => Type::All(each(all)),
+            Type::OneOf(all) => Type::choice(each(all)),
+            Type::Unknown => Type::Unknown,
         }
     }
 
@@ -345,6 +417,9 @@ pub(crate) trait Modules {
 
     /// Whether `module` is known to be from outside the project, to the code of `from`.
     fn is_outside(&self, from: &str, module: &str) -> bool;
+
+    /// The module that `name` of `module` stands for, if it is a whole one.
+    fn namespace(&self, from: &str, module: &str, name: &str) -> Option<String>;
 }
 
 impl<'g> Receivers<'g> {
@@ -367,6 +442,17 @@ impl<'g> Receivers<'g> {
         self.written(written, scope, 0)
     }
 
+    /// The module that `value` stands for, if it is a whole one.
+    pub(crate) fn namespace(&self, value: &Value, from: &str) -> Option<String> {
+        let imported = self.imported?;
+        let (module, name) = match value {
+            Value::In(module, name) => (module.clone(), name),
+            Value::Member(of, name) => (self.namespace(of, from)?, name),
+            _ => return None,
+        };
+        imported.modules.namespace(from, &module, name)
+    }
+
     /// The type, function or variable `name` of `module`.
     fn located(
         &self,
@@ -376,54 +462,71 @@ impl<'g> Receivers<'g> {
         scope: Scope,
         depth: usize,
     ) -> Type {
-        let path = self.imported.and_then(|imported| {
-            let modules = imported.modules;
-            modules.locate(scope.module, module, name)
-        });
-        let Some(path) = path else {
-            let is_own = |imported: Imported| {
-                !imported.library.passes_on() && imported.modules.is_own(scope.module, module)
+        // A type and a value can share a name, and here a value is meant.
+        let found = match self.locate(module, name, scope) {
+            Some(path) => self.of_facts(self.free_at(&path), given, depth),
+            None => Type::Unknown,
+        };
+        found.or(|| {
+            let found = self.located_type(module, name, scope, depth);
+            match given {
+                Some(_) if found.is_outside() => Type::Unknown,
+                Some(_) => found,
+                None => itself(found),
+            }
+        })
+    }
+
+    fn locate(&self, module: &str, name: &str, scope: Scope) -> Option<String> {
+        let modules = self.imported?.modules;
+        modules.locate(scope.module, module, name)
+    }
+
+    /// The type `name` of `module`.
+    fn located_type(&self, module: &str, name: &str, scope: Scope, depth: usize) -> Type {
+        let Some(path) = self.locate(module, name, scope) else {
+            let is_known = |imported: Imported| {
+                let modules = imported.modules;
+                (!imported.library.passes_on() && modules.is_own(scope.module, module))
+                    || modules.namespace(scope.module, module, name).is_some()
             };
-            return match given {
-                // A module, or something that isn't indexed.
-                None if self.imported.is_some_and(is_own) => Type::Unknown,
-                None => itself(Type::outside(name, Vec::new())),
-                Some(_) => Type::Unknown,
+            return match self.imported.is_some_and(is_known) {
+                true => Type::Unknown,
+                false => Type::outside(name, Vec::new()),
             };
         };
         if self.is_type(&path) {
-            let made = Type::Named {
+            return Type::Named {
                 path,
                 is_declared: true,
                 arguments: Vec::new(),
             };
-            return match given {
-                Some(_) => made,
-                None => itself(made),
-            };
         }
-        let mut found = Vec::new();
-        for fact in self.facts.get(last_segment(&path)).into_iter().flatten() {
-            let whole = joined(&fact.module, last_segment(&path));
-            if !fact.types.is_empty() || path.trim_start_matches("::") != whole {
-                continue;
-            }
-            let scope = Scope {
-                module: &fact.module,
-                types: &fact.types,
-                own: None,
-                holder: None,
-            };
-            if let Says::Means(written) = &fact.says {
-                let meant = self.written(written, scope, depth + 1);
-                return match given {
-                    Some(_) => meant,
-                    None => itself(meant),
-                };
-            }
-            found.push((*fact, scope));
+        let mut meanings = self.facts_at(&path).filter_map(|fact| match &fact.says {
+            Says::Means(written) => Some((fact, written)),
+            _ => None,
+        });
+        match meanings.next() {
+            Some((fact, written)) => self.written(written, scope_of(fact), depth + 1),
+            // A variable can be another name for a type.
+            None => something(self.of_facts(self.free_at(&path), None, depth)),
         }
-        self.of_facts(found, given, depth)
+    }
+
+    /// What is said about what a module has at `path`, which isn't inside a type.
+    fn facts_at<'s>(&'s self, path: &'s str) -> impl Iterator<Item = &'g Fact> + 's {
+        let path = path.trim_start_matches("::");
+        let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
+        let all = self.facts.get(name).into_iter().flatten().copied();
+        all.filter(move |f| f.types.is_empty() && f.module == module)
+    }
+
+    /// The functions and variables among those.
+    fn free_at(&self, path: &str) -> Vec<(&'g Fact, Scope<'g>)> {
+        let own = self.facts_at(path);
+        own.filter(|f| matches!(f.says, Says::Holds(_) | Says::Gives(..)))
+            .map(|f| (f, scope_of(f)))
+            .collect()
     }
 
     pub(crate) fn add_fact(&mut self, name: &'g str, fact: &'g Fact) {
@@ -510,6 +613,16 @@ impl<'g> Receivers<'g> {
             Value::Unknown => Type::Unknown,
             Value::Of(written) => self.written(written, scope, depth),
             Value::Type(written) => itself(self.written(written, scope, depth)),
+            Value::With(of, stated) => {
+                let stated = self.each_written(stated, scope, depth);
+                self.value(of, scope, depth).with(&stated)
+            }
+            Value::Parts(parts) => {
+                let parts = parts.iter();
+                let typed =
+                    parts.map(|(label, part)| (label.clone(), self.value(part, scope, depth)));
+                Type::Tuple(typed.collect())
+            }
             Value::Own => self.own(scope),
             Value::Base => {
                 let own = self.own(scope);
@@ -523,10 +636,13 @@ impl<'g> Receivers<'g> {
             }
             Value::Name(name) => self.name(name, None, scope, depth),
             Value::In(module, name) => self.located(module, name, None, scope, depth),
-            Value::Member(of, name) => {
-                let of = self.value(of, scope, depth);
-                self.member(&of, name, None, depth)
-            }
+            Value::Member(of, name) => match self.namespace(of, scope.module) {
+                Some(module) => self.located(&module, name, None, scope, depth),
+                None => {
+                    let of = self.value(of, scope, depth);
+                    self.member(&of, name, None, depth)
+                }
+            },
             Value::Call(callee, given) => self.call(callee, given, scope, depth),
             Value::Index(of, given) => {
                 let of = self.value(of, scope, depth);
@@ -562,7 +678,14 @@ impl<'g> Receivers<'g> {
             }
             Value::Part(of, at) => {
                 let of = self.value(of, scope, depth);
-                part(&of, *at)
+                match self.imported {
+                    Some(_) if !matches!(of, Type::Tuple(_)) => {
+                        let ways = self.ways_to_call(&of, depth).into_iter();
+                        let takes = ways.map(|(takes, _)| takes.get(*at).cloned());
+                        Type::one_of(takes.flatten()).or(|| part(&of, *at))
+                    }
+                    _ => part(&of, *at),
+                }
             }
             Value::Supposed(of) => self.value(of, scope, depth),
             Value::Payload(of, case, at) => {
@@ -637,20 +760,22 @@ impl<'g> Receivers<'g> {
                 parameter,
                 count,
             } => {
-                let wanted = match self.wanted(to, given, *argument, scope, depth) {
-                    // Of several functions it can only be for one that hands on as many things.
-                    Type::OneOf(all) => {
-                        let takes = |t: &Type| matches!(t, Type::Function(takes, _) if takes.len() == *count);
-                        Type::one_of(all.into_iter().filter(takes))
-                    }
-                    wanted => wanted,
-                };
-                if let Type::Function(takes, _) = &wanted {
-                    return match &takes[..] {
+                let wanted = self.wanted(to, given, *argument, scope, depth);
+                let ways = wanted.iter().flat_map(|w| self.ways_to_call(w, depth));
+                let mut ways: Vec<Vec<Type>> = ways.map(|(takes, _)| takes).collect();
+                // Of several functions it can only be for one that hands on as many things.
+                if ways.len() > 1 {
+                    let is_imported = self.imported.is_some();
+                    ways.retain(|takes| {
+                        takes.len() == *count || is_imported && takes.len() > *count
+                    });
+                }
+                if !ways.is_empty() {
+                    return Type::one_of(ways.iter().map(|takes| match &takes[..] {
                         // A closure can name the parts of the one tuple it is given.
                         [one @ Type::Tuple(_)] if *count > 1 => part(one, *parameter),
                         _ => takes.get(*parameter).cloned().unwrap_or(Type::Unknown),
-                    };
+                    }));
                 }
                 let Value::Member(of, name) = &**to else {
                     return Type::Unknown;
@@ -662,8 +787,52 @@ impl<'g> Receivers<'g> {
                 to,
                 given,
                 argument,
-            } => self.wanted(to, given, *argument, scope, depth),
+            } => Type::one_of(self.wanted(to, given, *argument, scope, depth)),
         }
+    }
+
+    /// What `of` takes and gives, for each way to call it.
+    fn ways_to_call(&self, of: &Type, depth: usize) -> Vec<(Vec<Type>, Type)> {
+        match of {
+            Type::Function(takes, gives) => vec![(takes.clone(), (**gives).clone())],
+            _ if self.imported.is_none() || self.is_spent(depth) => match of {
+                Type::OneOf(all) => {
+                    let each = all.iter().filter(|of| matches!(of, Type::Function(..)));
+                    each.flat_map(|of| self.ways_to_call(of, depth)).collect()
+                }
+                _ => Vec::new(),
+            },
+            Type::OneOf(all) | Type::All(all) => {
+                let each = all.iter();
+                each.flat_map(|of| self.ways_to_call(of, depth)).collect()
+            }
+            Type::Named { .. } => {
+                let members = self.members(of, "operator()");
+                let ways = members.iter().filter_map(|(fact, holder)| {
+                    let scope = Scope {
+                        own: Some(of),
+                        holder: Some(holder),
+                        ..scope_of(fact)
+                    };
+                    self.as_function(fact, scope, depth)
+                });
+                ways.collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the function that `fact` tells of takes and gives.
+    fn as_function(&self, fact: &Fact, scope: Scope, depth: usize) -> Option<(Vec<Type>, Type)> {
+        let Says::Gives(takes, gives) = &fact.says else {
+            return None;
+        };
+        let takes = takes.iter().map(|(_, w)| self.written(w, scope, depth + 1));
+        Some((takes.collect(), self.value(gives, scope, depth + 1)))
+    }
+
+    fn each_written(&self, all: &[Written], scope: Scope, depth: usize) -> Vec<Type> {
+        all.iter().map(|w| self.written(w, scope, depth)).collect()
     }
 
     fn own(&self, scope: Scope) -> Type {
@@ -708,9 +877,7 @@ impl<'g> Receivers<'g> {
             return Type::Unknown;
         }
         let depth = depth + 1;
-        let each = |all: &[Written]| -> Vec<Type> {
-            all.iter().map(|w| self.written(w, scope, depth)).collect()
-        };
+        let each = |all: &[Written]| self.each_written(all, scope, depth);
         match written {
             Written::Unknown | Written::Any => Type::Unknown,
             Written::Named(name, arguments) => {
@@ -730,18 +897,21 @@ impl<'g> Receivers<'g> {
                 }
             }
             Written::In(module, name, arguments) => {
-                let found = something(self.located(module, name, None, scope, depth));
-                match found {
+                let arguments = each(arguments);
+                let path = self.locate(module, name, scope);
+                let is_other_name = path.is_some_and(|path| !self.is_type(&path));
+                match self.located_type(module, name, scope, depth) {
                     Type::Named {
                         path,
                         is_declared,
                         arguments: own,
-                    } => Type::Named {
+                    } if own.is_empty() && !is_other_name => Type::Named {
                         path,
                         is_declared,
-                        arguments: if own.is_empty() { each(arguments) } else { own },
+                        arguments,
                     },
-                    other => other,
+                    // What an alias makes of its own type parameters.
+                    meant => meant.with(&arguments),
                 }
             }
             Written::Tuple(parts) => Type::Tuple(
@@ -759,6 +929,7 @@ impl<'g> Receivers<'g> {
             },
             Written::All(all) => Type::All(each(all)),
             Written::OneOf(all) => Type::choice(each(all)),
+            Written::Parameter(at) => Type::Parameter(*at),
             // The members of the library's own `Decodable` aren't all that a `Row` has.
             Written::AnyOf(of) => match self.written(of, scope, depth) {
                 Type::Named {
@@ -1004,6 +1175,10 @@ impl<'g> Receivers<'g> {
         let mut next = 0;
         while let Some(of) = found.get(next).cloned() {
             next += 1;
+            if let Type::All(all) = &of {
+                found.extend(all.iter().cloned());
+                continue;
+            }
             let Type::Named { path, .. } = &of else {
                 continue;
             };
@@ -1067,7 +1242,7 @@ impl<'g> Receivers<'g> {
         }
         match of {
             Type::OneOf(_) => of.then(&|of| self.member(of, name, given, depth)),
-            Type::Unknown | Type::Function(..) => Type::Unknown,
+            Type::Unknown | Type::Function(..) | Type::Parameter(_) => Type::Unknown,
             Type::Pointer(of) => self.member(of, name, given, depth),
             Type::All(all) => all.iter().fold(Type::Unknown, |found, of| {
                 found.or(|| self.member(of, name, given, depth))
@@ -1092,6 +1267,7 @@ impl<'g> Receivers<'g> {
                 found.or(|| match self.inner_type(inner, name, depth) {
                     Some(found) if given.is_some() => found,
                     Some(found) => itself(found),
+                    None if self.imported.is_some() => self.library(of, name, given, depth),
                     None => Type::Unknown,
                 })
             }
@@ -1199,12 +1375,19 @@ impl<'g> Receivers<'g> {
         for (fact, scope) in &found {
             match (&fact.says, given) {
                 (Says::Holds(value), None) => types.push(self.value(value, *scope, depth + 1)),
+                (Says::Holds(value), Some(given)) if self.imported.is_some() => {
+                    let held = self.value(value, *scope, depth + 1);
+                    types.push(self.called(&held, given, depth));
+                }
+                (Says::Gives(..), None) if self.imported.is_some() => {
+                    let function = self.as_function(fact, *scope, depth);
+                    types.extend(
+                        function.map(|(takes, gives)| Type::Function(takes, Box::new(gives))),
+                    );
+                }
                 (Says::Holds(value), Some(_)) => {
-                    match self.value(value, *scope, depth + 1) {
-                        Type::Function(_, gives) => types.push(*gives),
-                        // Another name for a type.
-                        Type::Itself(made) if self.imported.is_some() => types.push(*made),
-                        _ => {}
+                    if let Type::Function(_, gives) = self.value(value, *scope, depth + 1) {
+                        types.push(*gives);
                     }
                 }
                 (Says::Gives(takes, value), Some(given)) if places(takes, given).is_some() => {
@@ -1276,26 +1459,63 @@ impl<'g> Receivers<'g> {
     }
 
     fn call(&self, callee: &Value, given: &[Given], scope: Scope, depth: usize) -> Type {
+        // What the function's type parameters stand for isn't said.
+        self.called_by(callee, given, scope, depth).with(&[])
+    }
+
+    fn called_by(&self, callee: &Value, given: &[Given], scope: Scope, depth: usize) -> Type {
         match callee {
             Value::Name(name) => self.name(name, Some(given), scope, depth),
             Value::In(module, name) => self.located(module, name, Some(given), scope, depth),
-            Value::Member(of, name) => {
-                let of = self.value(of, scope, depth);
-                self.member(&of, name, Some(given), depth)
+            Value::Member(of, name) => match self.namespace(of, scope.module) {
+                Some(module) => self.located(&module, name, Some(given), scope, depth),
+                None => {
+                    let of = self.value(of, scope, depth);
+                    self.member(&of, name, Some(given), depth)
+                }
+            },
+            Value::With(callee, stated) => {
+                let stated = self.each_written(stated, scope, depth);
+                match self.called_by(callee, given, scope, depth) {
+                    // `new Box<Cart>()`
+                    Type::Named {
+                        path,
+                        is_declared,
+                        arguments,
+                    } if arguments.is_empty() => Type::Named {
+                        path,
+                        is_declared,
+                        arguments: stated,
+                    },
+                    made => made.with(&stated),
+                }
             }
             Value::Either(first, second) => self
-                .call(first, given, scope, depth)
-                .or(|| self.call(second, given, scope, depth)),
-            _ => match self.value(callee, scope, depth) {
-                Type::Itself(made) => *made,
-                Type::Function(_, gives) => *gives,
-                of @ Type::Named { .. } => self.member_of(&of, "operator()", Some(given), depth),
-                _ => Type::Unknown,
-            },
+                .called_by(first, given, scope, depth)
+                .or(|| self.called_by(second, given, scope, depth)),
+            _ => {
+                let of = self.value(callee, scope, depth);
+                self.called(&of, given, depth)
+            }
         }
     }
 
-    /// The type of the parameter that argument number `argument` is for.
+    /// What calling `of` gives.
+    fn called(&self, of: &Type, given: &[Given], depth: usize) -> Type {
+        match of {
+            Type::Itself(made) => (**made).clone(),
+            Type::Function(_, gives) => (**gives).clone(),
+            Type::Named { .. } => self.member_of(of, "operator()", Some(given), depth),
+            Type::OneOf(_) if self.imported.is_some() => {
+                of.then(&|of| self.called(of, given, depth))
+            }
+            Type::All(_) if self.imported.is_some() => of.then(&|of| self.called(of, given, depth)),
+            _ => Type::Unknown,
+        }
+    }
+
+    /// The types that the parameter for argument number `argument` has in each function that
+    /// the call can be of.
     fn wanted(
         &self,
         to: &Value,
@@ -1303,10 +1523,30 @@ impl<'g> Receivers<'g> {
         argument: usize,
         scope: Scope,
         depth: usize,
-    ) -> Type {
+    ) -> Vec<Type> {
+        let wanted = self.wanted_by(to, given, argument, scope, depth);
+        wanted.into_iter().map(|t| t.with(&[])).collect()
+    }
+
+    fn wanted_by(
+        &self,
+        to: &Value,
+        given: &[Given],
+        argument: usize,
+        scope: Scope,
+        depth: usize,
+    ) -> Vec<Type> {
         let mut own = None;
         let members = match to {
+            Value::With(to, stated) => {
+                let stated = self.each_written(stated, scope, depth);
+                let wanted = self.wanted_by(to, given, argument, scope, depth);
+                return wanted.into_iter().map(|t| t.with(&stated)).collect();
+            }
             Value::Member(of, name) => {
+                if let Some(module) = self.namespace(of, scope.module) {
+                    return self.wanted_in(&module, name, given, argument, scope, depth);
+                }
                 let of = match self.value(of, scope, depth) {
                     Type::Itself(of) => *of,
                     of => of.target(),
@@ -1345,48 +1585,41 @@ impl<'g> Receivers<'g> {
                             return self.parameter(&free, given, argument, depth);
                         }
                         let made = self.type_named(name, scope, depth);
-                        return made.map_or(Type::Unknown, |made| {
+                        return made.map_or(Vec::new(), |made| {
                             self.wanted_by_constructor(&made, given, argument, depth)
                         });
                     }
                 }
             }
             Value::In(module, name) => {
-                let made = match self.located(module, name, Some(&[]), scope, depth) {
-                    made @ Type::Named { .. } if self.imports_type(module, name, scope) => made,
-                    _ => {
-                        return self.wanted_by_function(module, name, given, argument, scope, depth)
-                    }
-                };
-                return self.wanted_by_constructor(&made, given, argument, depth);
+                return self.wanted_in(module, name, given, argument, scope, depth)
             }
             Value::Type(written) => {
                 let made = self.written(written, scope, depth);
                 return self.wanted_by_constructor(&made, given, argument, depth);
             }
-            _ => return Type::Unknown,
+            _ if self.imported.is_some() => {
+                let of = self.value(to, scope, depth);
+                let ways = self.ways_to_call(&of, depth).into_iter();
+                return ways
+                    .filter_map(|(takes, _)| takes.get(argument).cloned())
+                    .collect();
+            }
+            _ => return Vec::new(),
         };
         let found = members.iter().map(|(fact, holder)| {
             let scope = Scope {
-                module: &fact.module,
-                types: &fact.types,
                 own: own.as_ref(),
                 holder: Some(holder),
+                ..scope_of(fact)
             };
             (*fact, scope)
         });
         self.parameter(&found.collect::<Vec<_>>(), given, argument, depth)
     }
 
-    fn imports_type(&self, module: &str, name: &str, scope: Scope) -> bool {
-        let path = self
-            .imported
-            .and_then(|imported| imported.modules.locate(scope.module, module, name));
-        path.is_some_and(|path| self.is_type(&path))
-    }
-
-    /// `wanted` for the function `name` of `module`.
-    fn wanted_by_function(
+    /// `wanted` for the function or type `name` of `module`.
+    fn wanted_in(
         &self,
         module: &str,
         name: &str,
@@ -1394,30 +1627,16 @@ impl<'g> Receivers<'g> {
         argument: usize,
         scope: Scope,
         depth: usize,
-    ) -> Type {
-        let path = self
-            .imported
-            .and_then(|imported| imported.modules.locate(scope.module, module, name));
-        let Some(path) = path else {
-            return Type::Unknown;
+    ) -> Vec<Type> {
+        let Some(path) = self.locate(module, name, scope) else {
+            return Vec::new();
         };
-        let all = self.facts.get(last_segment(&path)).into_iter().flatten();
-        let own = all.filter(|f| {
-            f.types.is_empty()
-                && path.trim_start_matches("::") == joined(&f.module, last_segment(&path))
-        });
-        let found: Vec<(&Fact, Scope)> = own
-            .map(|f| {
-                let scope = Scope {
-                    module: &f.module,
-                    types: &f.types,
-                    own: None,
-                    holder: None,
-                };
-                (*f, scope)
-            })
-            .collect();
-        self.parameter(&found, given, argument, depth)
+        let free = self.free_at(&path);
+        if !free.is_empty() {
+            return self.parameter(&free, given, argument, depth);
+        }
+        let made = self.located_type(module, name, scope, depth);
+        self.wanted_by_constructor(&made, given, argument, depth)
     }
 
     fn wanted_by_constructor(
@@ -1426,16 +1645,15 @@ impl<'g> Receivers<'g> {
         given: &[Given],
         argument: usize,
         depth: usize,
-    ) -> Type {
+    ) -> Vec<Type> {
         let members = self.members(made, "init");
         let found: Vec<(&Fact, Scope)> = members
             .iter()
             .map(|(fact, holder)| {
                 let scope = Scope {
-                    module: &fact.module,
-                    types: &fact.types,
                     own: Some(made),
                     holder: Some(holder),
+                    ..scope_of(fact)
                 };
                 (*fact, scope)
             })
@@ -1450,11 +1668,18 @@ impl<'g> Receivers<'g> {
         given: &[Given],
         argument: usize,
         depth: usize,
-    ) -> Type {
+    ) -> Vec<Type> {
         let mut types: Vec<Type> = Vec::new();
         for (fact, scope) in found {
-            let Says::Gives(takes, _) = &fact.says else {
-                continue;
+            let takes = match &fact.says {
+                Says::Gives(takes, _) => takes,
+                // What it holds can be called.
+                Says::Holds(value) if self.imported.is_some() => {
+                    let held = self.value(value, *scope, depth + 1);
+                    types.extend(self.parameters_of(&held, given, argument, depth));
+                    continue;
+                }
+                _ => continue,
             };
             let at = places(takes, given).and_then(|places| places.get(argument).copied());
             let Some((_, written)) = at.and_then(|at| takes.get(at)) else {
@@ -1462,7 +1687,38 @@ impl<'g> Receivers<'g> {
             };
             types.push(self.written(written, *scope, depth + 1));
         }
-        Type::one_of(types)
+        types
+    }
+
+    /// The same for what is of the type `of`.
+    fn parameters_of(
+        &self,
+        of: &Type,
+        given: &[Given],
+        argument: usize,
+        depth: usize,
+    ) -> Vec<Type> {
+        match of {
+            Type::Function(takes, _) => takes.get(argument).cloned().into_iter().collect(),
+            Type::OneOf(all) | Type::All(all) => {
+                let each = all.iter();
+                each.flat_map(|of| self.parameters_of(of, given, argument, depth))
+                    .collect()
+            }
+            Type::Named { .. } if !self.is_spent(depth) => {
+                let members = self.members(of, "operator()");
+                let found = members.iter().map(|(fact, holder)| {
+                    let scope = Scope {
+                        own: Some(of),
+                        holder: Some(holder),
+                        ..scope_of(fact)
+                    };
+                    (*fact, scope)
+                });
+                self.parameter(&found.collect::<Vec<_>>(), given, argument, depth + 1)
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn index(&self, of: &Type, given: &[Given], depth: usize) -> Type {
@@ -1752,6 +2008,16 @@ fn is_nameless(of: &Type) -> bool {
     matches!(of, Type::Named { path, is_declared: false, .. } if path.is_empty())
 }
 
+/// Where what a fact says is written.
+fn scope_of(fact: &Fact) -> Scope<'_> {
+    Scope {
+        module: &fact.module,
+        types: &fact.types,
+        own: None,
+        holder: None,
+    }
+}
+
 fn itself(of: Type) -> Type {
     match of {
         Type::Unknown => Type::Unknown,
@@ -1788,15 +2054,12 @@ pub(crate) fn is_same(one: &str, other: &str) -> bool {
 
 /// Whether `path` is, or ends with, `end`.
 fn is_at(path: &str, end: &str) -> bool {
+    // It is a whole one.
+    if path.starts_with("::") {
+        return path == end;
+    }
     path.strip_suffix(end)
         .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
-}
-
-fn joined(module: &str, name: &str) -> String {
-    match module.is_empty() {
-        true => name.to_string(),
-        false => format!("{module}::{name}"),
-    }
 }
 
 fn last_segment(path: &str) -> &str {

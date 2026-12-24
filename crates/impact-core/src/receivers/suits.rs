@@ -240,9 +240,8 @@ impl<'g> Receivers<'g> {
         match (given, wanted) {
             // `Cart.self`
             (Type::Itself(_), _) if making == Making::Never && is_definite(wanted) => Suit::No,
-            (Type::Unknown | Type::Itself(_), _) | (_, Type::Unknown | Type::Itself(_)) => {
-                Suit::Unknown
-            }
+            (Type::Unknown | Type::Itself(_) | Type::Parameter(_), _)
+            | (_, Type::Unknown | Type::Itself(_) | Type::Parameter(_)) => Suit::Unknown,
             (Type::OneOf(all), _) => agreed(all.iter().map(|one| self.suits(one, wanted, making))),
             (_, Type::OneOf(all)) => agreed(all.iter().map(|one| self.suits(given, one, making))),
             (_, Type::All(all)) => {

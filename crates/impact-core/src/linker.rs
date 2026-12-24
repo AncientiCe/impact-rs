@@ -8,7 +8,7 @@ use crate::adapter::{
 use crate::directories::{Directories, Resolved};
 use crate::followed::{Facts, Followed};
 use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
-use crate::receivers::Modules;
+use crate::receivers::{Modules, Says};
 use crate::typed::Typed;
 use crate::visible::Visible;
 
@@ -156,6 +156,9 @@ struct Reexports {
     by_segment: HashMap<String, Vec<usize>>,
 }
 
+/// A module and a name in it.
+type Passed = (String, String);
+
 impl Reexports {
     /// `locate` says where a module named in the barrel at `file`'s module path really
     /// lives, for a re-export of another package (see `Packages::rewrite`).
@@ -213,6 +216,45 @@ impl Reexports {
                 found
                     .iter()
                     .any(|&i| is_barrel_of(&self.all[i].barrel, &wanted))
+            })
+    }
+
+    /// What the file that an import of `module` loads passes on under `name`, or may pass on
+    /// among everything of another module.
+    fn passed_on(&self, module: &str, name: &str) -> Vec<&Reexport> {
+        let wanted: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
+        let Some(candidates) = wanted.last().and_then(|last| self.by_segment.get(*last)) else {
+            return Vec::new();
+        };
+        // A barrel indexed under exactly `module` is the one the import loads; failing
+        // that, the same segment containment `module_scope` uses (`./lib` meaning
+        // `lib/index.ts`).
+        let matching = candidates.iter().map(|&i| &self.all[i]);
+        let matching = matching.filter(|r| r.name == name || (r.name == "*" && name != "default"));
+        let (exact, others): (Vec<&Reexport>, Vec<&Reexport>) =
+            matching.partition(|r| is_barrel_of(&r.barrel, &wanted));
+        if !exact.is_empty() {
+            return exact;
+        }
+        let contains = |r: &&Reexport| {
+            let segments: Vec<&str> = r.barrel.iter().map(String::as_str).collect();
+            contains_run(&segments, &wanted)
+        };
+        others.into_iter().filter(contains).collect()
+    }
+
+    /// The module that `name` of `module` stands for, through barrels of barrels.
+    fn namespace_of(&self, module: &str, name: &str, seen: &mut Vec<Passed>) -> Option<String> {
+        let key = (module.to_string(), name.to_string());
+        if seen.len() >= MAX_REEXPORT_STEPS || seen.contains(&key) {
+            return None;
+        }
+        seen.push(key);
+        self.passed_on(module, name)
+            .into_iter()
+            .find_map(|r| match r.origin.as_deref() {
+                Some("*") => Some(r.module.clone()),
+                origin => self.namespace_of(&r.module, origin.unwrap_or(name), seen),
             })
     }
 
@@ -1000,13 +1042,6 @@ impl<'g> Resolver<'g> {
         name: &str,
         seen: &mut Vec<(String, String)>,
     ) -> Vec<NodeId> {
-        let wanted: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
-        let Some(candidates) = wanted
-            .last()
-            .and_then(|last| self.evidence.reexports.by_segment.get(*last))
-        else {
-            return Vec::new();
-        };
         let key = (module.to_string(), name.to_string());
         if seen.len() >= MAX_REEXPORT_STEPS || seen.contains(&key) {
             return Vec::new();
@@ -1020,34 +1055,8 @@ impl<'g> Resolver<'g> {
             None => (name, None),
         };
 
-        // A barrel indexed under exactly `module` is the one the import loads; failing
-        // that, the same segment containment `module_scope` uses (`./lib` meaning
-        // `lib/index.ts`).
-        let matching: Vec<&Reexport> = candidates
-            .iter()
-            .map(|&i| &self.evidence.reexports.all[i])
-            .filter(|r| r.name == head || (r.name == "*" && name != "default"))
-            .filter(|r| r.origin.as_deref() != Some("*"))
-            .collect();
-        let barrel_is = |r: &Reexport, exact: bool| {
-            let segments: Vec<&str> = r.barrel.iter().map(String::as_str).collect();
-            if exact {
-                is_barrel_of(&r.barrel, &wanted)
-            } else {
-                contains_run(&segments, &wanted)
-            }
-        };
-        let barrels: Vec<&Reexport> = if matching.iter().any(|r| barrel_is(r, true)) {
-            matching
-                .into_iter()
-                .filter(|r| barrel_is(r, true))
-                .collect()
-        } else {
-            matching
-                .into_iter()
-                .filter(|r| barrel_is(r, false))
-                .collect()
-        };
+        let passed_on = self.evidence.reexports.passed_on(module, head).into_iter();
+        let barrels = passed_on.filter(|r| r.origin.as_deref() != Some("*"));
 
         let mut found = Vec::new();
         for reexport in barrels {
@@ -1394,6 +1403,7 @@ struct Located<'g> {
     /// The paths of what facts tell of and no symbol is there for, like another name for a type.
     told: HashSet<String>,
     known: RefCell<HashMap<(String, String, String), Option<String>>>,
+    namespaces: RefCell<HashMap<(String, String, String), Option<String>>>,
 }
 
 impl<'g> Located<'g> {
@@ -1408,7 +1418,7 @@ impl<'g> Located<'g> {
             let module = match &r.to_target {
                 RefTarget::Follow(used) => used.module.as_str(),
                 RefTarget::Fact(fact) => {
-                    if fact.types.is_empty() {
+                    if fact.types.is_empty() && !matches!(fact.says, Says::Implements(..)) {
                         told.insert(match fact.module.is_empty() {
                             true => r.to_name.clone(),
                             false => format!("{}::{}", fact.module, r.to_name),
@@ -1431,35 +1441,63 @@ impl<'g> Located<'g> {
             around,
             told,
             known: RefCell::new(HashMap::new()),
+            namespaces: RefCell::new(HashMap::new()),
         }
     }
 
-    fn look(&self, from: &str, module: &str, name: &str) -> Option<String> {
+    /// The resolver for the code of the module `from`, and `module` as that code means it.
+    fn within(&self, from: &str, module: &str) -> Option<(Rc<Resolver<'g>>, String)> {
         let (language, package) = self.around.get(from).copied()?;
         let rewritten = package.and_then(|p| self.scopes.packages.rewrite_module(p, module));
-        let module = rewritten.as_deref().unwrap_or(module);
-        let resolver = self.scopes.get(language, package, true);
+        let module = rewritten.unwrap_or_else(|| module.to_string());
+        Some((self.scopes.get(language, package, true), module))
+    }
+
+    fn look(&self, from: &str, module: &str, name: &str) -> Option<String> {
+        let (resolver, module) = self.within(from, module)?;
+        if let Some((head, rest)) = name.split_once("::") {
+            let reexports = &resolver.evidence.reexports;
+            if let Some(inner) = reexports.namespace_of(&module, head, &mut Vec::new()) {
+                return self.locate(from, &inner, rest);
+            }
+        }
+        let told = self
+            .told_in(&module, name)
+            .or_else(|| self.told_through(&resolver, &module, name, &mut Vec::new()));
+        if told.is_some() {
+            return told;
+        }
+        if name == "default" {
+            if let [id] = &resolver.in_module_default(&module)[..] {
+                return resolver.path_of(id).map(|path| format!("::{path}"));
+            }
+        }
         // Code is inside its own module, whose private names it sees.
         let inside = format!("{from}::{MODULE_SCOPE}");
+        let found = resolver.locate(&inside, &module, name).and_then(|found| {
+            // Something deeper down that has the name of a module isn't what is meant.
+            let path = match module.is_empty() {
+                true => name.to_string(),
+                false => format!("{module}::{name}"),
+            };
+            let own_scope = format!("{path}::{MODULE_SCOPE}");
+            let is_elsewhere = found != path && !resolver.at_path(&own_scope).is_empty();
+            (!is_elsewhere).then(|| format!("::{}", without_variant(found)))
+        });
+        found.or_else(|| {
+            let told = self.told_at_crate_root(from, &module, name)?;
+            Some(format!("::{told}"))
+        })
+    }
+
+    /// The path of what facts tell of right in `module`.
+    fn told_in(&self, module: &str, name: &str) -> Option<String> {
         let path = match module.is_empty() {
             true => name.to_string(),
             false => format!("{module}::{name}"),
         };
-        if let Some(found) = resolver.locate(&inside, module, name) {
-            // Something deeper down that has the name of a module isn't what is meant.
-            let is_module = || {
-                !resolver
-                    .at_path(&format!("{path}::{MODULE_SCOPE}"))
-                    .is_empty()
-            };
-            if found != path && is_module() {
-                return None;
-            }
-            return Some(format!("::{}", without_variant(found)));
-        }
         let paths = [path, format!("{module}::index::{name}")];
         let told = paths.into_iter().find(|path| self.told.contains(path));
-        let told = told.or_else(|| self.told_at_crate_root(from, module, name));
         told.map(|path| format!("::{path}"))
     }
 
@@ -1475,6 +1513,30 @@ impl<'g> Located<'g> {
             .map(|depth| format!("{}{rest}::{name}", segments[..depth].join("::")))
             .map(|path| path.trim_start_matches("::").to_string())
             .find(|path| self.told.contains(path))
+    }
+
+    /// The same for what `module` only passes on.
+    fn told_through(
+        &self,
+        resolver: &Resolver,
+        module: &str,
+        name: &str,
+        seen: &mut Vec<Passed>,
+    ) -> Option<String> {
+        let key = (module.to_string(), name.to_string());
+        if seen.len() >= MAX_REEXPORT_STEPS || seen.contains(&key) {
+            return None;
+        }
+        seen.push(key);
+        let passed_on = resolver.evidence.reexports.passed_on(module, name);
+        passed_on.into_iter().find_map(|r| {
+            let name = match r.origin.as_deref() {
+                Some("*") => return None,
+                origin => origin.unwrap_or(name),
+            };
+            self.told_in(&r.module, name)
+                .or_else(|| self.told_through(resolver, &r.module, name, seen))
+        })
     }
 }
 
@@ -1492,12 +1554,10 @@ impl Modules for Located<'_> {
     }
 
     fn is_own(&self, from: &str, module: &str) -> bool {
-        let Some((language, package)) = self.around.get(from).copied() else {
+        let Some((resolver, own)) = self.within(from, module) else {
             return false;
         };
-        let rewritten = package.and_then(|p| self.scopes.packages.rewrite_module(p, module));
-        let mut module = rewritten.as_deref().unwrap_or(module);
-        let resolver = self.scopes.get(language, package, true);
+        let mut module = own.as_str();
         loop {
             if module.is_empty() || !resolver.module_scope(module).is_empty() {
                 return true;
@@ -1513,6 +1573,19 @@ impl Modules for Located<'_> {
         let package = self.around.get(from).and_then(|(_, package)| *package);
         let rewritten = package.and_then(|p| self.scopes.packages.rewrite_module(p, module));
         rewritten.is_some_and(|module| within_module(&module, EXTERNAL))
+    }
+
+    fn namespace(&self, from: &str, module: &str, name: &str) -> Option<String> {
+        let key = (from.to_string(), module.to_string(), name.to_string());
+        if let Some(known) = self.namespaces.borrow().get(&key) {
+            return known.clone();
+        }
+        let found = self.within(from, module).and_then(|(resolver, module)| {
+            let reexports = &resolver.evidence.reexports;
+            reexports.namespace_of(&module, name, &mut Vec::new())
+        });
+        self.namespaces.borrow_mut().insert(key, found.clone());
+        found
     }
 }
 
