@@ -2,6 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::followed::Follow;
 use crate::graph::{ContractKind, EdgeKind, MethodShape, NodeKind};
 use crate::receivers::Fact;
 use crate::typed::{ExpressionId, FileDeclarations};
@@ -148,6 +149,9 @@ pub enum RefTarget {
     /// A use in a language without imports of single names, where a type's members can be
     /// declared in any file (see `visible`). The reference's `to_name` is a bare name.
     Visible(Use),
+    /// A use of a member whose type the linker follows, in a language with imports (see
+    /// `followed`).
+    Follow(Box<Follow>),
     /// What a declaration says about types, for such a language (see `receivers`). Not a use
     /// of anything: its reference is an `EdgeKind::HasType` one, with the declared name.
     Fact(Box<Fact>),

@@ -5,6 +5,7 @@ pub mod config;
 pub mod diff;
 pub mod directories;
 pub mod engine;
+pub mod followed;
 pub mod graph;
 pub mod indexer;
 mod library;

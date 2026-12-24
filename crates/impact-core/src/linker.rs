@@ -1,10 +1,14 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::adapter::{
     ContractRef, ContractRole, PackageDecl, RefDecl, RefTarget, EXTERNAL, MODULE_SCOPE,
 };
 use crate::directories::{Directories, Resolved};
+use crate::followed::{Facts, Followed};
 use crate::graph::{Confidence, Edge, EdgeKind, Node, NodeId, NodeKind, SymbolGraph};
+use crate::receivers::Modules;
 use crate::typed::Typed;
 use crate::visible::Visible;
 
@@ -123,8 +127,8 @@ fn bases_from_refs(refs: &[RefDecl]) -> Bases {
 /// them, shared by every scope's resolver.
 #[derive(Default, Clone)]
 struct Evidence {
-    reexports: std::rc::Rc<Reexports>,
-    bases: std::rc::Rc<Bases>,
+    reexports: Rc<Reexports>,
+    bases: Rc<Bases>,
 }
 
 /// What an adapter calls the crate root when a file's path alone doesn't show where the
@@ -547,6 +551,7 @@ impl<'g> Resolver<'g> {
             RefTarget::Expression(_)
             | RefTarget::Declarations(_)
             | RefTarget::Visible(_)
+            | RefTarget::Follow(_)
             | RefTarget::Fact(_) => None,
         }
     }
@@ -559,7 +564,7 @@ impl<'g> Resolver<'g> {
     fn resolve_in_module(&self, r: &RefDecl, module: &str) -> Option<(Vec<NodeId>, Confidence)> {
         let rooted = match module.strip_prefix(UNKNOWN_CRATE_ROOT) {
             Some(rest) if rest.is_empty() || rest.starts_with("::") => {
-                Some(self.at_crate_root(r, rest)?)
+                Some(self.at_crate_root(&r.from_qualified_path, &r.to_name, rest)?)
             }
             _ => None,
         };
@@ -629,11 +634,32 @@ impl<'g> Resolver<'g> {
         ))
     }
 
-    /// The module `crate{rest}` means to the code `r` sits in, when the adapter couldn't
+    /// The path of what the code at `from` means by `name` of `module`, if it is one thing.
+    fn locate(&self, from: &str, module: &str, name: &str) -> Option<&'g str> {
+        let rooted = match module.strip_prefix(UNKNOWN_CRATE_ROOT) {
+            Some(rest) if rest.is_empty() || rest.starts_with("::") => {
+                Some(self.at_crate_root(from, name, rest)?)
+            }
+            _ => None,
+        };
+        let module = rooted.as_deref().unwrap_or(module);
+        let ids = match module.is_empty() {
+            true => self.at_path(name),
+            false => self.under_module(from, module, name),
+        };
+        let mut paths: Vec<&str> = ids.iter().filter_map(|id| self.path_of(id)).collect();
+        // A type and a function can share a name, and the type says more.
+        if paths.iter().any(|path| self.types.contains(path)) {
+            paths.retain(|path| self.types.contains(path));
+        }
+        let first = paths.first()?;
+        paths.iter().all(|path| path == first).then_some(first)
+    }
+
+    /// The module `crate{rest}` means to the code at `from`, when the adapter couldn't
     /// tell where the crate starts: the nearest directory above it that holds the name.
-    fn at_crate_root(&self, r: &RefDecl, rest: &str) -> Option<String> {
-        let from = r.from_qualified_path.as_str();
-        let name = split_argument(&r.to_name).0.trim_start_matches("::");
+    fn at_crate_root(&self, from: &str, name: &str, rest: &str) -> Option<String> {
+        let name = split_argument(name).0.trim_start_matches("::");
         let head = name.split("::").next().unwrap_or(name);
         let segments: Vec<&str> = from.split("::").collect();
         (0..segments.len())
@@ -1263,9 +1289,22 @@ impl<'p> Packages<'p> {
             RefTarget::Module(m) | RefTarget::ModuleDefault(m) => m,
             _ => return None,
         };
+        let rewritten = self.rewrite_module(package, module)?;
+        let to_target = match r.to_target {
+            RefTarget::ModuleDefault(_) => RefTarget::ModuleDefault(rewritten),
+            _ => RefTarget::Module(rewritten),
+        };
+        Some(RefDecl {
+            to_target,
+            ..r.clone()
+        })
+    }
+
+    /// Where the module an import of `package` names is, as `rewrite` says.
+    fn rewrite_module(&self, package: usize, module: &str) -> Option<String> {
         let (first, rest) = match module.split_once("::") {
             Some((first, rest)) => (first, Some(rest)),
-            None => (module.as_str(), None),
+            None => (module, None),
         };
         let (language, own) = self.packages[package];
         // Already a path into this package's own symbols. A crate `axum` living in a
@@ -1283,7 +1322,7 @@ impl<'p> Packages<'p> {
                 .find(|(l, p)| *l == language && p.name == dependency.package)
                 .map(|(_, p)| *p)
         };
-        let rewritten = match (target, rest) {
+        Some(match (target, rest) {
             // Without a root to tell this package's own modules by, `cookie` can be one of
             // them as well as the dependency.
             (None, _) if own.module_root.is_empty() => return None,
@@ -1293,15 +1332,137 @@ impl<'p> Packages<'p> {
             }
             (Some(_), Some(rest)) => rest.to_string(),
             (Some(target), None) => target.module_root.clone(),
-        };
-        let to_target = match r.to_target {
-            RefTarget::ModuleDefault(_) => RefTarget::ModuleDefault(rewritten),
-            _ => RefTarget::Module(rewritten),
-        };
-        Some(RefDecl {
-            to_target,
-            ..r.clone()
         })
+    }
+}
+
+/// A language, a package and whether it is test code.
+type Around<'g> = (&'g str, Option<usize>, bool);
+
+/// The resolvers for what the code of each package sees, each made when it is first needed.
+struct Scopes<'g> {
+    graph: &'g SymbolGraph,
+    packages: &'g Packages<'g>,
+    evidence: Evidence,
+    owners: &'g HashMap<&'g NodeId, (&'g str, Option<usize>)>,
+    known: RefCell<HashMap<Around<'g>, Rc<Resolver<'g>>>>,
+}
+
+impl<'g> Scopes<'g> {
+    /// `as_test` is whether it is code that may also use dev-only dependencies.
+    fn get(&self, language: &'g str, package: Option<usize>, as_test: bool) -> Rc<Resolver<'g>> {
+        let key = (language, package, as_test);
+        if let Some(known) = self.known.borrow().get(&key) {
+            return known.clone();
+        }
+        let visible = package.map(|p| {
+            if as_test {
+                &self.packages.visible_to_tests[p]
+            } else {
+                &self.packages.visible[p]
+            }
+        });
+        let made = Rc::new(Resolver::build_where(
+            self.graph,
+            self.evidence.clone(),
+            |n| {
+                if matches!(n.kind, NodeKind::Contract(_)) {
+                    return true;
+                }
+                if n.language != language {
+                    return false;
+                }
+                match (
+                    visible,
+                    self.owners.get(&n.id).and_then(|(_, owner)| *owner),
+                ) {
+                    (Some(visible), Some(owner)) => visible.contains(&owner),
+                    _ => true,
+                }
+            },
+        ));
+        self.known.borrow_mut().insert(key, made.clone());
+        made
+    }
+}
+
+/// Finds what modules have under a name for one language (see `followed`).
+struct Located<'g> {
+    scopes: &'g Scopes<'g>,
+    /// The language and the package of the code in each module.
+    around: HashMap<&'g str, (&'g str, Option<usize>)>,
+    /// The paths of what facts tell of and no symbol is there for, like another name for a type.
+    told: HashSet<String>,
+    known: RefCell<HashMap<(String, String, String), Option<String>>>,
+}
+
+impl<'g> Located<'g> {
+    fn new(scopes: &'g Scopes<'g>, refs: &'g [RefDecl], graph: &'g SymbolGraph) -> Self {
+        let by_path: HashMap<&str, &NodeId> = graph
+            .nodes()
+            .map(|n| (n.qualified_path.as_str(), &n.id))
+            .collect();
+        let mut around = HashMap::new();
+        let mut told = HashSet::new();
+        for r in refs {
+            let module = match &r.to_target {
+                RefTarget::Follow(used) => used.module.as_str(),
+                RefTarget::Fact(fact) => {
+                    if fact.types.is_empty() {
+                        told.insert(match fact.module.is_empty() {
+                            true => r.to_name.clone(),
+                            false => format!("{}::{}", fact.module, r.to_name),
+                        });
+                    }
+                    fact.module.as_str()
+                }
+                _ => continue,
+            };
+            if around.contains_key(module) {
+                continue;
+            }
+            let from = by_path.get(r.from_qualified_path.as_str());
+            if let Some(owner) = from.and_then(|id| scopes.owners.get(*id)) {
+                around.insert(module, *owner);
+            }
+        }
+        Self {
+            scopes,
+            around,
+            told,
+            known: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn look(&self, from: &str, module: &str, name: &str) -> Option<String> {
+        let (language, package) = self.around.get(from).copied()?;
+        let rewritten = package.and_then(|p| self.scopes.packages.rewrite_module(p, module));
+        let module = rewritten.as_deref().unwrap_or(module);
+        let resolver = self.scopes.get(language, package, true);
+        // Code is inside its own module, whose private names it sees.
+        let inside = format!("{from}::{MODULE_SCOPE}");
+        if let Some(path) = resolver.locate(&inside, module, name) {
+            return Some(format!("::{}", without_variant(path)));
+        }
+        let path = match module.is_empty() {
+            true => name.to_string(),
+            false => format!("{module}::{name}"),
+        };
+        let paths = [path, format!("{module}::index::{name}")];
+        let told = paths.into_iter().find(|path| self.told.contains(path));
+        told.map(|path| format!("::{path}"))
+    }
+}
+
+impl Modules for Located<'_> {
+    fn locate(&self, from: &str, module: &str, name: &str) -> Option<String> {
+        let key = (from.to_string(), module.to_string(), name.to_string());
+        if let Some(known) = self.known.borrow().get(&key) {
+            return known.clone();
+        }
+        let found = self.look(from, module, name);
+        self.known.borrow_mut().insert(key, found.clone());
+        found
     }
 }
 
@@ -1343,14 +1504,14 @@ pub fn link(
     let visible = Visible::new(graph, refs);
     let packages = Packages::new(packages);
     let evidence = Evidence {
-        reexports: std::rc::Rc::new(Reexports::from_refs(refs, |barrel, r| {
+        reexports: Rc::new(Reexports::from_refs(refs, |barrel, r| {
             let package = packages.owner_of_module(barrel)?;
             match packages.rewrite(package, r)?.to_target {
                 RefTarget::Module(module) => Some(module),
                 _ => None,
             }
         })),
-        bases: std::rc::Rc::new(bases_from_refs(refs)),
+        bases: Rc::new(bases_from_refs(refs)),
     };
     let owners: HashMap<&NodeId, (&str, Option<usize>)> = graph
         .nodes()
@@ -1359,7 +1520,21 @@ pub fn link(
             (&n.id, (language, packages.owner(language, &n.file)))
         })
         .collect();
-    let mut by_scope: HashMap<(&str, Option<usize>, bool), Resolver> = HashMap::new();
+    let scopes = Scopes {
+        graph,
+        packages: &packages,
+        evidence,
+        owners: &owners,
+        known: RefCell::new(HashMap::new()),
+    };
+    let located = Located::new(&scopes, refs, graph);
+    let language_of = |path: &str| {
+        let id = resolver.by_qualified_path.get(path);
+        id.and_then(|id| owners.get(id))
+            .map_or("", |(language, _)| *language)
+    };
+    let facts = Facts::collect(graph, refs, language_of, &located);
+    let mut followed: HashMap<&str, Option<Followed>> = HashMap::new();
     let mut edges = Vec::new();
 
     // A function that calls the same thing twice depends on it once.
@@ -1387,6 +1562,31 @@ pub fn link(
                 continue;
             }
             let (language, package) = owners.get(from_id).copied().unwrap_or_default();
+            let otherwise = match &r.to_target {
+                RefTarget::Follow(used) => {
+                    let followed = followed
+                        .entry(language)
+                        .or_insert_with(|| Followed::new(graph, &facts, language, &located));
+                    if let Some(found) = followed.as_ref().and_then(|f| f.resolve(used)) {
+                        edges.extend(found.into_iter().map(|(to, confidence)| Edge {
+                            from: from_id.clone(),
+                            to,
+                            kind: r.kind,
+                            confidence,
+                        }));
+                        continue;
+                    }
+                    let Some(otherwise) = &used.otherwise else {
+                        continue;
+                    };
+                    Some(RefDecl {
+                        to_target: (**otherwise).clone(),
+                        ..r.clone()
+                    })
+                }
+                _ => None,
+            };
+            let r = otherwise.as_ref().unwrap_or(r);
             let rewritten = if Directories::handles(r) {
                 let file = graph.node(from_id).map_or("", |n| n.file.as_str());
                 match directories.resolve(r, language, file) {
@@ -1417,29 +1617,7 @@ pub fn link(
                     RefTarget::Module(_) | RefTarget::ModuleDefault(_)
                 )
             });
-            let targets = by_scope
-                .entry((language, package, as_test))
-                .or_insert_with(|| {
-                    let visible = package.map(|p| {
-                        if as_test {
-                            &packages.visible_to_tests[p]
-                        } else {
-                            &packages.visible[p]
-                        }
-                    });
-                    Resolver::build_where(graph, evidence.clone(), |n| {
-                        if matches!(n.kind, NodeKind::Contract(_)) {
-                            return true;
-                        }
-                        if n.language != language {
-                            return false;
-                        }
-                        match (visible, owners.get(&n.id).and_then(|(_, owner)| *owner)) {
-                            (Some(visible), Some(owner)) => visible.contains(&owner),
-                            _ => true,
-                        }
-                    })
-                });
+            let targets = scopes.get(language, package, as_test);
             let overriding = targets.overriding(resolved_ref);
             let resolved = match targets.resolve_ref(resolved_ref) {
                 // A guess by name adds nothing once the implementations are known.
